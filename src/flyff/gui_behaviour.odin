@@ -33,13 +33,20 @@ TILE_LINE_GAP :: f32(4) // between the title line and the line under it
 // One row in the browser. Every behaviour is a FILE, so there is exactly one row per file and no
 // second kind to distinguish - the `builtin` / `shadowed` pair went with the built-in registry, and
 // with it the state where two tiles were both called `hunt`.
+//
+// Everything past the name is read out of the file by the scan, which already parses it for the blurb.
+// The tile is the editor's card seen from outside - same category icon, same counts - so it reads off
+// the same three facts a card's headline does.
 Gui_Bhv_Row :: struct {
-  name:    string, // owned
-  blurb:   string, // owned ("" when the file carries no `desc`)
-  // The FIRST rule's WHEN, as one line. Shown in the Interrupts tab, where the question is "what would
-  // this take over on" - and the answer is the top rule's condition, because arming a behaviour arms
-  // its whole list and the list is read in order.
-  trigger: string, // owned
+  name:       string, // owned
+  blurb:      string, // owned ("" when the file carries no `desc`)
+  // The FIRST rule's WHEN, as one line, and its category. The answer to "what would this take over on"
+  // is the top rule's condition, because arming a behaviour arms its whole list and the list is read
+  // in order.
+  trigger:    string, // owned
+  category:   Block_Cat,
+  route:      string, // owned ("" when the behaviour walks no route)
+  rule_count: int,
 }
 
 gui_free_bhv_rows :: proc(ps: ^Panel_State) {
@@ -47,6 +54,7 @@ gui_free_bhv_rows :: proc(ps: ^Panel_State) {
     delete(r.name)
     delete(r.blurb)
     delete(r.trigger)
+    delete(r.route)
   }
   clear(&ps.browser_rows)
 }
@@ -67,9 +75,15 @@ gui_scan_behaviours :: proc(ps: ^Panel_State) {
       delete(row.blurb)
       row.blurb = strings.clone(doc.desc)
       row.trigger = gui_bhv_rules_trigger_text(&doc)
+      row.route = strings.clone(doc.route)
+      row.rule_count = len(doc.rules)
+      row.category = len(doc.rules) > 0 ? event_cat(doc.rules[0].condition.first_row) : .Flow
       behaviour_doc_free(&doc)
     } else {
+      // A file this build refuses (a pre-cutover graph) still gets a row - it is on disk and hiding it
+      // would leave you wondering where it went - but it has nothing to describe itself with.
       row.trigger = strings.clone("")
+      row.route = strings.clone("")
     }
     append(&ps.browser_rows, row)
   }
@@ -141,9 +155,9 @@ gui_behaviour_dock :: proc(ps: ^Panel_State, f: ^Gui_Frame) {
   line := f.script_line
   col := COL_ACCENT
   if f.script_in_watcher {
-    // Worth calling out loudly: the step counter is frozen on the SUSPENDED step while a region runs,
-    // so without this the dock looks stuck.
-    line = fmt.tprintf("interrupt: %s", line)
+    // Worth calling out loudly: the step counter is frozen on the SUSPENDED step while an always-on
+    // behaviour has the tick, so without this the dock looks stuck.
+    line = fmt.tprintf("always on: %s", line)
     col = COL_WARN
   } else if f.script_paused {
     col = COL_TEXT_DIM
@@ -151,41 +165,41 @@ gui_behaviour_dock :: proc(ps: ^Panel_State, f: ^Gui_Frame) {
   status := fmt.ctprintf("step %d/%d   %s", f.script_pc, f.script_len, line == "" ? "(starting)" : line)
   status_w := imgui.CalcTextSize(status).x
 
-  // What is WATCHING, above the step line. An armed watcher used to be invisible until the instant it
-  // fired, and then only as the word "interrupt" in front of the step line - so "is my escape actually
-  // on?" had no answer short of running `interrupt list` in the REPL. One chip each, lit while it has
-  // control, with its fire tally.
-  watch_line := ""
-  if f.rule_count > 0 {
-    b := strings.builder_make(context.temp_allocator)
-    for i in 0 ..< f.rule_count {
-      if i > 0 {
-        strings.write_string(&b, "   ")
-      }
-      row := f.rules[i]
-      strings.write_string(&b, row.live ? "> " : "- ")
-      strings.write_string(&b, gui_ellipsize(row.label, 28))
-      if row.fires > 0 {
-        fmt.sbprintf(&b, " x%d", row.fires)
-      }
+  // WHICH RULE HAS CONTROL, above the step line, as one chip per rule in the order they are read. It
+  // used to be a single string with `> ` and `- ` glued in front of each name, which said the same
+  // thing and read as a log line - the list's whole claim is that it is a LIST and the first true one
+  // wins, so drawing it as separated rows with the live one lit is the claim made visible.
+  chips := make([dynamic]cstring, 0, f.rule_count, context.temp_allocator)
+  chips_w := f32(0)
+  for i in 0 ..< f.rule_count {
+    row := f.rules[i]
+    label := row.fires > 0 \
+    ? fmt.ctprintf("%s  x%d", gui_ellipsize(row.label, 26), row.fires) \
+    : fmt.ctprintf("%s", gui_ellipsize(row.label, 26))
+    append(&chips, label)
+    if i > 0 {
+      chips_w += px(5)
     }
-    watch_line = strings.to_string(b)
+    chips_w += gui_chip_w(label)
   }
-  watch_c := fmt.ctprintf("%s", watch_line)
-  watch_w := watch_line == "" ? f32(0) : imgui.CalcTextSize(watch_c).x
 
-  w := max(row_w, status_w, watch_w)
+  w := max(row_w, status_w, chips_w)
   x0 := imgui.GetCursorPosX()
 
-  if watch_line != "" {
-    imgui.SetCursorPosX(x0 + (w - watch_w) * 0.5)
-    wp := imgui.GetCursorScreenPos()
-    imgui.Dummy({watch_w, imgui.GetTextLineHeight()})
-    wdl := imgui.GetWindowDrawList()
-    imgui.DrawList_AddText(wdl, {wp.x + 1, wp.y + 1}, u32_of({0, 0, 0, 0.75}), watch_c)
-    imgui.DrawList_AddText(wdl, wp, u32_of(f.script_in_watcher ? COL_WARN : tint(COL_TEXT_DIM, 0.95)), watch_c)
+  if len(chips) > 0 {
+    imgui.SetCursorPosX(x0 + (w - chips_w) * 0.5)
+    cp := imgui.GetCursorScreenPos()
+    imgui.Dummy({chips_w, gui_chip_h()})
+    cdl := imgui.GetWindowDrawList()
+    x := cp.x
+    for label, i in chips {
+      cw := gui_chip_w(label)
+      live := f.rules[i].live
+      gui_chip_draw(cdl, {x, cp.y}, cw, label, live ? COL_ACCENT : COL_TEXT_DIM, live, false, true)
+      x += cw + px(5)
+    }
     if imgui.IsItemHovered() {
-      imgui.SetTooltip("This behaviour's rules, in the order they are read. Every tick the list is read top to bottom and the first one whose condition holds runs - the lit one is that rule.")
+      imgui.SetTooltip("This behaviour's rules, in the order they are read. Every tick the list is read top to bottom and the first one whose WHEN holds runs - the lit one is that rule.")
     }
   }
 
@@ -211,7 +225,7 @@ gui_behaviour_dock :: proc(ps: ^Panel_State, f: ^Gui_Frame) {
       panel_enqueue(ps, "script resume")
     }
   } else {
-    if gui_icon_button("tp_pause", ICON_PAUSE, false, "Pause - freezes the whole machine, interrupts included  ('script pause')") {
+    if gui_icon_button("tp_pause", ICON_PAUSE, false, "Pause - freezes the whole machine, always-on behaviours included  ('script pause')") {
       panel_enqueue(ps, "script pause")
     }
   }
@@ -243,8 +257,8 @@ gui_behaviour_browser :: proc(ps: ^Panel_State, f: ^Gui_Frame) {
 
 @(private = "file")
 gui_browser_window :: proc(ps: ^Panel_State, f: ^Gui_Frame) {
-  // Taller than the tile grid needs: the interrupt checklist lives under it in the same scroll region,
-  // and a section you have to scroll to find is a section nobody knows exists.
+  // Taller than one screen of tiles needs: the grid is the whole dialog now, and a browser you have to
+  // scroll after every third behaviour is one you stop reading.
   if !gui_begin_dialog("Behaviours", 640, 660, &ps.browser_open) {
     imgui.End()
     return
@@ -259,31 +273,29 @@ gui_browser_window :: proc(ps: ^Panel_State, f: ^Gui_Frame) {
 
   imgui.Dummy({0, 2})
 
-  // TWO TABS, for the two VERBS. A behaviour is something you RUN or something you ARM, and the same
-  // document can be either - arming one just puts its rule list above whatever else is running (see
-  // interrupt.odin). It used to be three, because a document could also be a sub-chart you PLACED; that
-  // third verb went away with the graph.
+  // A FILTER, where there used to be a second tab.
   //
-  // The SEARCH stays above the bar so it filters whichever tab is open; a per-tab search box would be
-  // two boxes to remember you had typed in. Counts in the labels, the same trick the editor's Problems
-  // tab uses: the tab is then the answer to "is there anything in there".
+  // The tab was called "Interrupts" and it was a checklist - a different rendering of the same files,
+  // with its own wording, its own two paragraphs of explanation and its own right-click menu. But there
+  // is only one kind of document: "always on" is a STATE a behaviour can be in, not a kind it can be,
+  // and the state belongs on the tile. So the second tab became a filter over the one grid, and the
+  // toggle moved onto the row it is about.
   behaviours := len(ps.browser_rows)
   armed := f.armed_watcher_count
+  if gui_chip("bhvall", fmt.ctprintf("All (%d)", behaviours), COL_ACCENT, !ps.browser_armed_only, "Every saved behaviour.") {
+    ps.browser_armed_only = false
+  }
+  imgui.SameLine(0, px(6))
+  if gui_chip("bhvarmed", fmt.ctprintf("Always on (%d)", armed), COL_OK, ps.browser_armed_only, ED_ALWAYS_ON_TIP) {
+    ps.browser_armed_only = true
+  }
+  imgui.Dummy({0, px(4)})
+
   // The list stops short of the bottom so the footer has a line; without the reservation the child
   // takes the whole remaining height and the footer lands outside the window.
   footer := imgui.GetTextLineHeightWithSpacing()
   if imgui.BeginChild("##bhvgrid", {0, -footer}, {}) {
-    if imgui.BeginTabBar("##bhvtabs") {
-      if imgui.BeginTabItem(behaviours == 0 ? "Behaviours" : fmt.ctprintf("Behaviours (%d)", behaviours)) {
-        gui_bhv_tile_section(ps, f, filter)
-        imgui.EndTabItem()
-      }
-      if imgui.BeginTabItem(armed == 0 ? "Interrupts" : fmt.ctprintf("Interrupts (%d)", armed)) {
-        gui_bhv_irq_section(ps, f, filter)
-        imgui.EndTabItem()
-      }
-      imgui.EndTabBar()
-    }
+    gui_bhv_tile_section(ps, f, filter)
   }
   imgui.EndChild()
 
@@ -331,98 +343,70 @@ gui_fit_right :: proc(s: string, avail: f32) -> cstring {
   return "..."
 }
 
+// What "always on" means, in one place. The editor's toggle, the browser's filter and this file's
+// tiles all point at it, which is the whole reason it is a constant: three surfaces explaining the same
+// mechanism in three sets of words is how "always watch" and "Interrupts" ended up on screen together.
+ED_ALWAYS_ON_TIP ::
+  "Armed: this behaviour's rules are read whatever else is happening - above the rules of whatever is " +
+  "running - and the first one whose WHEN holds takes over. The behaviour underneath is suspended " +
+  "mid-step and resumes exactly where it was.\n\n" +
+  "ANY behaviour can be armed. One with a single 'once' rule is what you usually want; a whole farm " +
+  "loop armed this way would take over and never give the tick back."
+
+// Is <name> armed, and is it happy? Off the frame snapshot - the draw phase may not read the session.
+@(private = "file")
+gui_bhv_armed :: proc(f: ^Gui_Frame, name: string) -> (armed: bool, why: string) {
+  for i in 0 ..< f.armed_watcher_count {
+    if f.armed[i].name == name {
+      return true, f.armed[i].ok ? "" : f.armed[i].why
+    }
+  }
+  return false, ""
+}
+
 // Every behaviour, as tiles.
 @(private = "file")
 gui_bhv_tile_section :: proc(ps: ^Panel_State, f: ^Gui_Frame, filter: string) {
-  // The New tile is first and is never filtered out: it is the way IN to the editor, and hiding it
-  // behind a search that happens to match nothing is the moment you most want to make one.
-  gui_bhv_new_tile(ps)
+  // The New tile is first and is never filtered out by the SEARCH: it is the way IN to the editor, and
+  // hiding it behind a query that happens to match nothing is the moment you most want to make one. The
+  // armed filter does hide it, because "start a new behaviour" is not an answer to "what is armed".
+  if !ps.browser_armed_only {
+    gui_bhv_new_tile(ps)
+  }
   matched := 0
   for &r in ps.browser_rows {
     if filter != "" && !strings.contains(strings.to_lower(r.name, context.temp_allocator), filter) {
       continue
     }
+    armed, _ := gui_bhv_armed(f, r.name)
+    if ps.browser_armed_only && !armed {
+      continue
+    }
     matched += 1
     gui_bhv_tile(ps, f, &r)
   }
+  if ps.browser_armed_only {
+    matched += gui_bhv_orphan_rows(ps, f)
+  }
   if matched == 0 {
     imgui.PushStyleColorImVec4(.Text, COL_TEXT_DIM)
-    imgui.TextUnformatted(filter != "" ? "Nothing matches that." : "No behaviours yet - the + tile starts one.")
+    switch {
+    case filter != "":
+      imgui.TextUnformatted("Nothing matches that.")
+    case ps.browser_armed_only:
+      imgui.TextWrapped("Nothing is always on. Open a behaviour and turn on 'Always on' to have its rules read above whatever is running.")
+    case:
+      imgui.TextUnformatted("No behaviours yet - the + tile starts one.")
+    }
     imgui.PopStyleColor(1)
   }
 }
 
-// Watcher-only documents, as a checklist rather than a tile grid. A tile invites a click that runs the
-// thing, and running one of these is not what you want from it - you want it ARMED, which is a state,
-// and a checkbox is the control for a state. Each row is one `interrupt on|off` away from the console.
-//
-// A document lands in this section because it is NOTHING BUT WATCHERS, not because a header said so:
-// there is one kind of document now, and "something you arm" is a shape it can have.
+// An armed name whose FILE IS GONE. It still occupies a slot and still says so in `status`, so it has
+// to be reachable here - otherwise the only way to clear it is the console. Drawn as a red row rather
+// than a tile because there is nothing behind it to open, run or configure.
 @(private = "file")
-gui_bhv_irq_section :: proc(ps: ^Panel_State, f: ^Gui_Frame, filter: string) {
-  imgui.Dummy({0, px(8)})
-  imgui.SeparatorText("Always watching - armed, not run")
-  imgui.PushStyleColorImVec4(.Text, COL_TEXT_DIM)
-  imgui.TextWrapped("Ticked, a behaviour's rules are read whatever else is happening - above the rules of whatever is running - and the first one whose condition holds takes over. The behaviour underneath is suspended mid-step and resumes exactly where it was.")
-  imgui.Dummy({0, px(4)})
-  imgui.TextWrapped("ANY behaviour can be armed; there is no separate kind of document. One with a single edge-triggered rule is what you usually want here - a whole farm loop armed as an interrupt would take over and never give the tick back.")
-  imgui.PopStyleColor(1)
-  imgui.Dummy({0, px(6)})
-
-  for &r in ps.browser_rows {
-    if filter != "" && !strings.contains(strings.to_lower(r.name, context.temp_allocator), filter) {
-      continue
-    }
-    on := false
-    bad := ""
-    for i in 0 ..< f.armed_watcher_count {
-      if f.armed[i].name == r.name {
-        on = true
-        if !f.armed[i].ok {
-          bad = f.armed[i].why
-        }
-        break
-      }
-    }
-    imgui.PushID(fmt.ctprintf("irq%s", r.name))
-    want := on
-    if imgui.Checkbox(fmt.ctprintf("%s", r.name), &want) {
-      panel_enqueue(ps, fmt.tprintf("interrupt %s %s", want ? "on" : "off", r.name))
-    }
-    // The WHOLE row is the right-click target, not just whichever half happens to be the last item.
-    // BeginPopupContextItem would bind to the trigger text alone, so right-clicking the name - which
-    // is the obvious thing to aim at - would do nothing.
-    row_hovered := imgui.IsItemHovered()
-    imgui.SameLine(0, px(10))
-    imgui.PushStyleColorImVec4(.Text, bad != "" ? COL_BAD : (on ? COL_WARN : COL_TEXT_DIM))
-    imgui.TextUnformatted(fmt.ctprintf("%s", bad != "" ? bad : fmt.tprintf("takes over on %s", r.trigger)))
-    imgui.PopStyleColor(1)
-    row_hovered ||= imgui.IsItemHovered()
-    if row_hovered && imgui.IsMouseClicked(.Right) {
-      imgui.OpenPopup("##irqctx")
-    }
-    if imgui.BeginPopup("##irqctx") {
-      if imgui.Selectable("Open in editor") {
-        name := strings.clone(r.name, context.temp_allocator)
-        ps.browser_open = false
-        gui_editor_open(ps, name)
-      }
-      if imgui.Selectable("Test it now (ignores the trigger)") {
-        panel_enqueue(ps, fmt.tprintf("interrupt test %s", r.name))
-        ps.browser_open = false
-      }
-      if imgui.Selectable("Delete") {
-        panel_enqueue(ps, fmt.tprintf("interrupt off %s", r.name))
-        panel_enqueue(ps, fmt.tprintf("script delete %s", r.name))
-        ps.browser_rescan = true
-      }
-      imgui.EndPopup()
-    }
-    imgui.PopID()
-  }
-
-  // An enabled name whose file is gone still occupies a slot and still says so in `status`, so it has
-  // to be visible here too - otherwise the only way to clear it is the console.
+gui_bhv_orphan_rows :: proc(ps: ^Panel_State, f: ^Gui_Frame) -> (shown: int) {
   for i in 0 ..< f.armed_watcher_count {
     seen := false
     for r in ps.browser_rows {
@@ -434,17 +418,22 @@ gui_bhv_irq_section :: proc(ps: ^Panel_State, f: ^Gui_Frame, filter: string) {
     if seen {
       continue
     }
-    imgui.PushID(fmt.ctprintf("irqm%s", f.armed[i].name))
-    want := true
-    if imgui.Checkbox(fmt.ctprintf("%s", f.armed[i].name), &want) {
-      panel_enqueue(ps, fmt.tprintf("interrupt off %s", f.armed[i].name))
-    }
-    imgui.SameLine(0, px(10))
+    shown += 1
+    imgui.PushID(fmt.ctprintf("orphan%s", f.armed[i].name))
     imgui.PushStyleColorImVec4(.Text, COL_BAD)
-    imgui.TextUnformatted("its file is gone - untick to forget it")
+    imgui.TextUnformatted(fmt.ctprintf("%s", f.armed[i].name))
     imgui.PopStyleColor(1)
+    imgui.SameLine(0, px(10))
+    imgui.PushStyleColorImVec4(.Text, COL_TEXT_DIM)
+    imgui.TextUnformatted("its file is gone")
+    imgui.PopStyleColor(1)
+    imgui.SameLine(0, px(10))
+    if imgui.SmallButton("Forget it") {
+      panel_enqueue(ps, fmt.tprintf("alwayson off %s", f.armed[i].name))
+    }
     imgui.PopID()
   }
+  return
 }
 
 // What one tile says, independent of how it is drawn. Both kinds of tile fill this and hand it to
@@ -583,9 +572,14 @@ gui_bhv_tile :: proc(ps: ^Panel_State, f: ^Gui_Frame, r: ^Gui_Bhv_Row) {
   //     that no item follows is what EndChild asserts on ("Code uses SetCursorPos() to extend
   //     window/parent boundaries"), and it fired on whichever tile happened to be drawn last.
   // Ordinary flow - SameLine, then cursor moves an item immediately follows - has no such hazard.
+  armed, armed_why := gui_bhv_armed(f, r.name)
+  loadable := r.rule_count > 0 // a file this build refuses parses to nothing, and running it would too
+
   tile_h := gui_bhv_tile_h()
   load_label: cstring = running ? "Restart" : "Load"
   load_w := gui_text_button_w(load_label, 16)
+  arm_label: cstring = "Always on"
+  arm_w := gui_text_button_w(arm_label, 10)
   load_h := f32(24)
   row_x := imgui.GetCursorPosX()
   row_y := imgui.GetCursorPosY()
@@ -597,30 +591,44 @@ gui_bhv_tile :: proc(ps: ^Panel_State, f: ^Gui_Frame, r: ^Gui_Bhv_Row) {
   tile_min := imgui.GetItemRectMin()
   tile_max := imgui.GetItemRectMax()
 
-  icon_col := COL_ACCENT
+  // ICON AND COUNT off the file's own rules, so a tile says the same three things a card's headline
+  // does: what this is about, how big it is, and what state it is in. It used to be one generic
+  // document glyph on every row, which made a grid of behaviours look like a grid of nothing.
+  icon := loadable ? ed_cat_icon(r.category) : ICON_FILE
+  icon_col := loadable ? ed_cat_color(r.category) : COL_TEXT_DIM
+  tail := ""
+  switch {
+  case !loadable:
+    tail = "will not load"
+  case r.route != "":
+    tail = fmt.tprintf("%d rule%s  -  %s", r.rule_count, r.rule_count == 1 ? "" : "s", r.route)
+  case:
+    tail = fmt.tprintf("%d rule%s", r.rule_count, r.rule_count == 1 ? "" : "s")
+  }
+  // One tag line, and RUNNING wins it: what a behaviour is doing right now outranks what it is set to
+  // do when you are not looking.
   tag := ""
   tag_col := COL_TEXT_DIM
-  if running {
+  switch {
+  case running:
     tag = f.script_paused ? "PAUSED" : "running"
     tag_col = f.script_paused ? COL_WARN : COL_OK
+  case armed_why != "":
+    tag = armed_why
+    tag_col = COL_BAD
+  case armed:
+    tag = "always on"
+    tag_col = COL_OK
   }
-  // The text stops where the button starts. Handing gui_bhv_tile_body a narrower rect is all it takes:
-  // it fits the title and right-aligns the badge against whatever rect it is given, so the button's
+  // The text stops where the buttons start. Handing gui_bhv_tile_body a narrower rect is all it takes:
+  // it fits the title and right-aligns the badge against whatever rect it is given, so the buttons'
   // width comes off the box rather than being special-cased inside the one layout proc.
   text_max := tile_max
-  text_max.x -= load_w + px(TILE_PAD)
+  text_max.x -= load_w + arm_w + px(TILE_PAD) + px(6)
   gui_bhv_tile_body(
     tile_min,
     text_max,
-    {
-      icon = ICON_FILE,
-      icon_col = icon_col,
-      title = r.name,
-      title_col = COL_TEXT,
-      tag = tag,
-      tag_col = tag_col,
-      sub = r.blurb,
-    },
+    {icon = icon, icon_col = icon_col, title = r.name, title_col = COL_TEXT, tag = tag, tag_col = tag_col, sub = r.blurb, tail = tail},
   )
 
   if hovered {
@@ -648,9 +656,10 @@ gui_bhv_tile :: proc(ps: ^Panel_State, f: ^Gui_Frame, r: ^Gui_Bhv_Row) {
         panel_enqueue(ps, "script stop")
       }
     }
-    // Two doors into the same editor. "Configure" lands on the Options tab and is the one you want nine
-    // times out of ten - you are retuning a behaviour, not rewriting it - so it goes first.
-    if imgui.Selectable("Configure...") {
+    // Two doors into the same editor. "Settings" lands straight in the behaviour-settings popup - its
+    // description, its route, its collision gate - which is what you want when you are retuning a
+    // behaviour rather than rewriting it.
+    if imgui.Selectable("Settings...") {
       name := strings.clone(r.name, context.temp_allocator)
       ps.browser_open = false
       gui_editor_open(ps, name, true)
@@ -659,6 +668,14 @@ gui_bhv_tile :: proc(ps: ^Panel_State, f: ^Gui_Frame, r: ^Gui_Bhv_Row) {
       name := strings.clone(r.name, context.temp_allocator)
       ps.browser_open = false
       gui_editor_open(ps, name)
+    }
+    if armed {
+      // Fire it once with the trigger ignored - the only way to see what an armed behaviour DOES
+      // without standing in front of whatever is supposed to set it off.
+      if imgui.Selectable("Test it now (ignores the WHEN)") {
+        panel_enqueue(ps, fmt.tprintf("alwayson test %s", r.name))
+        ps.browser_open = false
+      }
     }
     imgui.Separator()
     if imgui.Selectable("Duplicate...") {
@@ -675,6 +692,8 @@ gui_bhv_tile :: proc(ps: ^Panel_State, f: ^Gui_Frame, r: ^Gui_Bhv_Row) {
     // it back, and `script reseed` does it now. That is what replaced "delete the file to get the
     // built-in back" when the built-ins stopped existing.
     if imgui.Selectable("Delete") {
+      // Disarm FIRST: a deleted file that is still armed becomes an orphan row nobody asked for.
+      panel_enqueue(ps, fmt.tprintf("alwayson off %s", r.name))
       panel_enqueue(ps, fmt.tprintf("script delete %s", r.name))
       ps.browser_rescan = true
     }
@@ -690,20 +709,42 @@ gui_bhv_tile :: proc(ps: ^Panel_State, f: ^Gui_Frame, r: ^Gui_Bhv_Row) {
   // the tile and centred in it, the row still advances by the tile's height and the grid is unchanged.
   //
   {
+    // ALWAYS ON, then Load. The toggle is on the tile rather than in the menu because it is a STATE and
+    // states belong where you can read them - that is the whole argument for deleting the second tab,
+    // and it would be a hollow one if turning it on still took a right-click.
+    imgui.SameLine(0, 0)
+    imgui.SetCursorPosX(row_x + tile_w - load_w - arm_w - px(TILE_PAD) - px(6))
+    imgui.SetCursorPosY(row_y + (tile_h - px(load_h)) * 0.5)
+    if !loadable {
+      imgui.BeginDisabled()
+    }
+    if gui_text_button("tilearm", arm_label, load_h, 10, armed, ED_ALWAYS_ON_TIP, COL_OK) {
+      panel_enqueue(ps, fmt.tprintf("alwayson %s %s", armed ? "off" : "on", r.name))
+    }
+    if !loadable {
+      imgui.EndDisabled()
+    }
+
     imgui.SameLine(0, 0)
     imgui.SetCursorPosX(row_x + tile_w - load_w - px(TILE_PAD))
     imgui.SetCursorPosY(row_y + (tile_h - px(load_h)) * 0.5)
+    if !loadable {
+      imgui.BeginDisabled()
+    }
     if gui_text_button(
       "tileload",
       load_label,
       load_h,
       16,
       true,
-      running ? "Start this chart again from the top" : "Run this chart now, and close this window",
+      running ? "Start this behaviour again from the top" : "Run this behaviour now, and close this window",
       COL_OK,
     ) {
       panel_enqueue(ps, fmt.tprintf("script run %s", r.name))
       ps.browser_open = false // you asked for it to run; the list has done its job
+    }
+    if !loadable {
+      imgui.EndDisabled()
     }
   }
 }

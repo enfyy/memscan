@@ -2,6 +2,7 @@ package flyff
 
 import "core:fmt"
 import "core:math"
+import "core:math/rand"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
@@ -74,6 +75,17 @@ AGGRO_COL :: rl.Color{255, 120, 90, 255} // ring on a mob whose m_idDest is US -
 GIANT_SCAN_NS :: i64(1_200_000_000) // rescan interval (~1.2s; giants are rare + slow, so this is plenty)
 SEL_COL :: rl.Color{241, 196, 15, 255} // selected-target highlight ring (yellow)
 RANGE_COL :: rl.Color{46, 204, 113, 130} // attack_range ring around the player (soft green)
+// Where an area cast last went off. `aoe_roam` records the CHARACTER's spot (the zone burns on the
+// ground under it); `pull` records the TARGET's, which is where its splash landed - two verbs, one
+// array, and in both cases the ring answers "am I spreading these out or stacking them?".
+// Orange because it is fire on the floor, and because nothing else on the map is that hue - a zone must
+// never be mistaken for a mob, a waypoint or the range ring.
+AOE_ZONE_COL :: rl.Color{230, 126, 34, 255}
+// The radar draws a zone for a fixed window rather than reading each block's `duration` argument: the
+// drawing does not know which behaviour dropped it, and a couple of seconds either way changes nothing
+// about the question you are asking ("are these spread out?").
+AOE_ZONE_DRAW_NS :: i64(7_000_000_000)
+AOE_ZONE_DRAW_RADIUS :: f32(3)
 
 // --- Phase 4 radar interaction (click-to-target / shift-click-to-move) + juice (penya pop, move mark) ---
 HIT_R :: f32(12) // screen-px radius: a left-click within this of a mob dot targets it
@@ -95,9 +107,13 @@ PAINT_BAD :: rl.Color{230, 70, 70, 255}  // the pre-validation's rejected tail, 
 // is the whole canopy, not the trunk), but tinted olive so "the validator saw this and let it through"
 // is visible rather than looking like a miss.
 PAINT_SOFT :: rl.Color{186, 168, 74, 255}
-PAINT_SWATH_A :: 30                      // swath fill alpha - the quads tile edge-to-edge, so this is flat
+PAINT_SWATH_A :: 30                      // swath fill alpha - applied ONCE per pixel by the blit, see radar_bake_sweep
 PAINT_LINE_A :: 200                      // centreline alpha (legible where the swath is faint)
 PAINT_LINE_W :: f32(2.0)                 // centreline thickness (px)
+// How far a mitred corner may run, in brush half-widths. A hairpin's exact miter is infinite, and a spike
+// shooting off the lane reads far worse than a blunt corner - so past this the join is blunted and a round
+// joint disc is dropped on the node instead (exact, and free in an opaque pass). See sweep_node_offset.
+PAINT_MITER_MAX :: f32(1.6)
 // Screen-space floor for the two sweep HIT TESTS (start a stroke inside the ring / click the lane to
 // cancel). A melee attack_range is ~1.75 units, which at a normal zoom is a 5px ring - unclickable. The
 // floor only widens what counts as a grab; the painted swath itself is always exactly attack_range wide,
@@ -117,6 +133,30 @@ WAYPOINT_DIM_A :: 110 // alpha outside waypoint mode
 WAYPOINT_COL :: rl.Color{255, 196, 64, 255} // amber: unclaimed by mobs (red/green), fences (cyan) or sweep
 WAYPOINT_SEL_COL :: rl.Color{255, 255, 255, 255}
 WAYPOINT_LINE_COL :: rl.Color{255, 196, 64, 150}
+
+// The BEHAVIOUR'S route, which is a different thing from the set you are editing and has to look like
+// one. Violet against the editor's amber: far enough apart to tell at a glance which flags a click
+// would move, and it is a hue nothing else on this map uses.
+//
+// It is drawn whenever a behaviour with a route is open or running, faint by default - where the bot is
+// going is worth seeing while you farm, and worth staying out of the way of - and brought up to full
+// strength by the `route` toggle (key P / the Overlays popup).
+ROUTE_COL :: rl.Color{186, 140, 255, 255}
+ROUTE_LINE_COL :: rl.Color{186, 140, 255, 150}
+ROUTE_DIM_A :: 70 // fainter than a dimmed editing set: this one is background by default
+ROUTE_JUMP_PX :: f32(7) // the chevron over a jump stop
+ROUTE_DWELL_R :: f32(7) // the ring around a stop that holds
+
+// One hue per SECTION, picked by position in the set rather than by hashing the name: a hash gives two
+// neighbouring pockets colours that may be a shade apart, and the point of tinting them is telling them
+// apart. Cycled, so a route with more sections than this repeats rather than running out.
+ROUTE_SECTION_COLS := [?]rl.Color {
+  {120, 220, 255, 255}, // ice
+  {140, 255, 170, 255}, // mint
+  {255, 170, 210, 255}, // rose
+  {255, 220, 120, 255}, // sand
+  {180, 190, 255, 255}, // periwinkle
+}
 
 // Player-path trail (radar juice; toggle: `trail`). A faint fading breadcrumb line behind the player,
 // sampled into a radar-local ring each frame when the player has moved >= TRAIL_MIN_STEP world units
@@ -189,9 +229,6 @@ Laser_Fx :: struct {
 
 SFX_SR :: 44100 // sample rate (Hz)
 // Durations pre-converted to whole sample counts (Odin won't truncate a fractional float const to int).
-CHIME_N1 :: 3969 // ~90ms  @ 44100
-CHIME_N2 :: 6174 // ~140ms
-CHIME_ATK :: 220 // ~5ms attack
 ZAP_N :: 5733 // ~130ms
 ZAP_ATK :: 132 // ~3ms attack
 
@@ -211,21 +248,114 @@ sfx_from_samples :: proc(buf: []i16) -> rl.Sound {
   return rl.LoadSoundFromWave(wave)
 }
 
-// Soft coin-ish "+penya" chime: two short rising sine notes (A5 -> E6), ~230ms.
-synth_penya_chime :: proc() -> rl.Sound {
-  notes := [2]f32{880, 1318.5}
-  durs := [2]int{CHIME_N1, CHIME_N2}
-  buf := make([]i16, durs[0] + durs[1])
-  off := 0
-  for n in 0 ..< 2 {
-    for i in 0 ..< durs[n] {
-      t := f32(i) / f32(SFX_SR)
-      s := math.sin(2 * math.PI * notes[n] * t) * sfx_env(i, durs[n], CHIME_ATK) * 0.18
-      buf[off + i] = i16(s * 32767)
-    }
-    off += durs[n]
+// ===========================================================================
+// The "+penya" sound: money.wav, played without turning into a machine gun.
+//
+// Embedded rather than loaded, the way the fonts are (gui.odin): build.bat's resource step copies a
+// directory called `resources` and this one is `resource`, so that xcopy is a no-op and nothing under
+// it reaches the build output. `rl.LoadSound("uhoh.mp3")` below is the standing demonstration - it asks
+// for a bare relative name for a file that lives in resource/font/sfx/, has therefore almost certainly
+// never loaded, and says nothing about it because PlaySound on a zero Sound is a silent no-op.
+//
+// The sample is 1.223s and farming runs at roughly a kill a second, so copies of it overlap
+// essentially always. That is three separate problems, and each constant below answers exactly one:
+//
+//   - RETRIGGER. An rl.Sound has ONE playback state; PlaySound on a playing one restarts it from
+//     zero. Straight PlaySound per gain would chop a 1.2s sample into 200ms stubs - you would never
+//     once hear the actual sound. Hence a pool of ALIASES (shared sample data, independent playback).
+//   - CLIPPING. Independent voices sum in the mixer, so four copies of a sample mastered near full
+//     scale is 4x amplitude and it distorts. Hence PENYA_SFX_DUCK: each voice already playing makes
+//     the next one quieter, so the mix cannot grow past roughly one sample's worth of level.
+//   - SAMENESS. The identical waveform once a second is what turns a good sound into an irritating
+//     one, at any volume. Hence PENYA_SFX_PITCH_VAR.
+//
+// A whole frame's pops are already one trigger (the play_chime flag at the drain site), so a
+// five-corpse pull is ONE voice - pitched up a little to read as bigger - and never five.
+// ===========================================================================
+
+PENYA_SFX_VOICES :: 5 // concurrent copies. A 1.2s sample at ~1 kill/s wants a few; more than this is inaudible anyway
+PENYA_SFX_MIN_GAP :: f64(0.07) // seconds between voices. Below this a second trigger adds nothing but level
+PENYA_SFX_DUCK :: f32(0.62) // each ALREADY-PLAYING voice multiplies the new one's volume
+PENYA_SFX_VOLUME_MIN :: f32(0.15) // ...but never past this, or a good pull goes silent just when it earns most
+PENYA_SFX_PITCH_VAR :: f32(0.06) // +/- 6% random pitch
+PENYA_SFX_BURST_PITCH :: f32(0.03) // + per extra corpse in one batch (capped), so a big pull sounds bigger
+PENYA_SFX_BURST_MAX :: f32(0.12) // ...up to here. Past ~1.15x it stops sounding like money and starts squeaking
+PENYA_SFX_PAN_RANGE :: f32(0.18) // pan either side of centre (0.5). Full stereo on a HUD is a one-minute novelty
+
+SFX_MONEY := #load("../../resource/audio/money.wav")
+
+// The pool plus the one piece of state the rate floor needs. Owned by cli_radar for the window's life.
+Penya_Sfx :: struct {
+  voices:      [PENYA_SFX_VOICES]rl.Sound, // [0] is the real sound, the rest are aliases of it
+  loaded:      bool,
+  last_played: f64, // rl.GetTime() of the last voice started
+}
+
+// Load money.wav once and fan it out into aliases. Aliases share the sample data, so the pool costs one
+// copy of the audio however many voices it has.
+penya_sfx_load :: proc(sfx: ^Penya_Sfx) {
+  wave := rl.LoadWaveFromMemory(".wav", raw_data(SFX_MONEY), i32(len(SFX_MONEY)))
+  sfx.voices[0] = rl.LoadSoundFromWave(wave)
+  for i in 1 ..< PENYA_SFX_VOICES {
+    sfx.voices[i] = rl.LoadSoundAlias(sfx.voices[0])
   }
-  return sfx_from_samples(buf)
+  rl.UnloadWave(wave) // LoadSoundFromWave has copied it
+  sfx.loaded = true
+}
+
+// Free it. The asymmetry is load-bearing: an alias does not own its samples, so it must go through
+// UnloadSoundAlias, and every alias has to go BEFORE the source whose data they are all pointing at.
+penya_sfx_unload :: proc(sfx: ^Penya_Sfx) {
+  if !sfx.loaded {
+    return
+  }
+  for i := PENYA_SFX_VOICES - 1; i >= 1; i -= 1 {
+    rl.UnloadSoundAlias(sfx.voices[i])
+  }
+  rl.UnloadSound(sfx.voices[0])
+  sfx.loaded = false
+}
+
+// Play one voice for a batch of <corpses> pops. <pan> is -1..1 (left..right) from where the money
+// landed relative to the view centre; <volume> is the configured level. Silently does nothing when the
+// rate floor says no or every voice is busy - dropping a sound is always better than cutting one off.
+penya_sfx_play :: proc(sfx: ^Penya_Sfx, corpses: int, pan: f32, volume: f32) {
+  if !sfx.loaded {
+    return
+  }
+  now := rl.GetTime()
+  if now - sfx.last_played < PENYA_SFX_MIN_GAP {
+    return
+  }
+  // The first free voice, and how many are busy - one pass answers both. A busy pool means DROP it:
+  // stealing a voice is the retrigger fault by another name, and a cap that is simply "how many voices
+  // exist" cannot drift out of step with reality the way a counter can.
+  free := -1
+  active := 0
+  for i in 0 ..< PENYA_SFX_VOICES {
+    if rl.IsSoundPlaying(sfx.voices[i]) {
+      active += 1
+    } else if free < 0 {
+      free = i
+    }
+  }
+  if free < 0 {
+    return
+  }
+  burst := min(PENYA_SFX_BURST_MAX, f32(max(0, corpses - 1)) * PENYA_SFX_BURST_PITCH)
+  level := clamp(volume, 0, 1) * (1 + burst) // a burst is a touch louder as well as a touch higher
+  for _ in 0 ..< active {
+    level *= PENYA_SFX_DUCK
+  }
+  level = max(level, min(PENYA_SFX_VOLUME_MIN, clamp(volume, 0, 1)))
+  jitter := (rand.float32() * 2 - 1) * PENYA_SFX_PITCH_VAR
+
+  voice := sfx.voices[free]
+  rl.SetSoundVolume(voice, level)
+  rl.SetSoundPitch(voice, 1 + jitter + burst)
+  rl.SetSoundPan(voice, 0.5 + clamp(pan, -1, 1) * PENYA_SFX_PAN_RANGE)
+  rl.PlaySound(voice)
+  sfx.last_played = now
 }
 
 // Short descending "zap" on kill: a sine glide 1200 -> 200 Hz over ~130ms (phase-accumulated for a clean sweep).
@@ -259,6 +389,8 @@ Radar_Blip :: struct {
   reachable:    bool, // straight-line reach to it is clear (terrain + object OBBs) - else drawn faded
   name_match:   bool, // monster/unclass matches the active name filter (always true when no filter) - drives coloring
   aggro:        bool, // its m_idDest is US: it is chasing/attacking the player (priority-ladder rung 1)
+  hitpoints:    i64, // currentHP as read during the gather (monsters/unclassified only; 0 when hp_off unpinned)
+  dead:         bool, // hitpoints <= 0 - only ever true for a caller that passed keep_corpses (the death watch)
 }
 
 // A "Giant *" monster located by the throttled map-wide scan (radar_scan_giants). Cached across frames in
@@ -764,7 +896,10 @@ radar_name_cache_free :: proc(cache: ^map[uintptr]Radar_Name_Entry) {
 // player / other) via its species AI: <propbase> is the resolved MoverProp array base (0 => everything
 // Unclassified) and <player_ai> the local player's species AI (0xFFFFFFFF => don't flag players). The
 // <player> object itself is skipped (it's drawn separately as the white arrow). Appends Radar_Blips.
-radar_gather_movers :: proc(session: ^Session, world, player: uintptr, propbase: uintptr, player_ai: u32, px, pz, radius: f32, out: ^[dynamic]Radar_Blip, filter: []string, name_cache: ^map[uintptr]Radar_Name_Entry, now: i64) {
+// <keep_corpses> keeps dead-but-not-despawned monsters in the output (flagged .dead) instead of dropping
+// them. Only the death watch wants that - it is the alive -> dead TRANSITION that tells it something was
+// killed - and every other caller keeps the default, so nothing else sees a corpse.
+radar_gather_movers :: proc(session: ^Session, world, player: uintptr, propbase: uintptr, player_ai: u32, px, pz, radius: f32, out: ^[dynamic]Radar_Blip, filter: []string, name_cache: ^map[uintptr]Radar_Name_Entry, now: i64, keep_corpses := false) {
   tracy.ZoneN("Gather_Movers")
   handle := session.proc_info.handle
   base := session.proc_info.base
@@ -835,14 +970,19 @@ radar_gather_movers :: proc(session: ^Session, world, player: uintptr, propbase:
           // Drop dead-but-not-despawned monsters immediately (currentHP <= 0) so a corpse's dot vanishes on
           // death instead of lingering through the despawn animation. Same death signal obj_is_selectable
           // uses; a failed HP read leaves it drawn. Only monsters/unclassified movers corpse this way.
+          // keep_corpses inverts the drop: the blip is flagged .dead and handed to the caller instead.
+          hitpoints: i64
+          is_dead := false
           if (kind == .Monster || kind == .Unclassified) && L.hp_off != 0 {
             if hpv, hok := engine.read_value(handle, obj + uintptr(L.hp_off), .U32); hok {
-              if i32(u32(engine.value_as_u64(.U32, hpv))) <= 0 {
+              hitpoints = i64(i32(u32(engine.value_as_u64(.U32, hpv))))
+              is_dead = hitpoints <= 0
+              if is_dead && !keep_corpses {
                 continue
               }
             }
           }
-          blip := Radar_Blip{pos = pos, obj = obj, kind = kind, name_match = true}
+          blip := Radar_Blip{pos = pos, obj = obj, kind = kind, name_match = true, hitpoints = hitpoints, dead = is_dead}
           if my_objid != 0 && (kind == .Monster || kind == .Unclassified) {
             if dv, dok := engine.read_value(handle, obj + uintptr(L.iddest_off), .U32); dok {
               blip.aggro = u32(engine.value_as_u64(.U32, dv)) == my_objid
@@ -1019,17 +1159,79 @@ radar_draw_arrow :: proc(sp: rl.Vector2, a_deg, length, half: f32, col: rl.Color
 }
 
 
+// Which set is being drawn, and how loud. The editing set and a behaviour's route are the same shape
+// and mean completely different things - one is what a click would move, the other is where the bot
+// will walk - so they are drawn in different hues and this is the switch between them.
+Waypoint_Draw :: enum {
+  Editing, // radar mode W: full strength, names shown, hover highlighted
+  Idle, // the editing set while you are doing something else: dimmed amber
+  Route_Dim, // the behaviour's route, in the background
+  Route_Bright, // the same, with the `route` toggle on: full strength and every named stop labelled
+}
+
 // The waypoint route: the path first, then a numbered flag per point. Order is the whole content of a
 // waypoint set, so the drawing leads with it - the connecting line with a mid-segment arrow says which
-// way round the route goes, which a scatter of numbered pins does not. Dimmed to WAYPOINT_DIM_A outside
-// the editor so a route stays readable while farming without competing with the mob dots.
-radar_draw_waypoints :: proc(set: Waypoint_Set, editing: bool, hover: int, cam: [2]f32, scale: f32, center: rl.Vector2) {
+// way round the route goes, which a scatter of numbered pins does not. Dimmed outside the editor so a
+// route stays readable while farming without competing with the mob dots.
+//
+// A stop can also say something about ITSELF - jump at it, hold on it, belong to a named section - and
+// each of those gets a mark rather than a label, because the whole reason they are on the map is to be
+// readable without stopping to read.
+radar_draw_waypoints :: proc(set: Waypoint_Set, style: Waypoint_Draw, hover: int, cam: [2]f32, scale: f32, center: rl.Vector2) {
   if len(set.waypoints) == 0 {
     return
   }
-  alpha := u8(editing ? 255 : WAYPOINT_DIM_A)
-  line_col := WAYPOINT_LINE_COL
-  line_col.a = u8(f32(WAYPOINT_LINE_COL.a) * f32(alpha) / 255)
+  editing := style == .Editing
+  route := style == .Route_Dim || style == .Route_Bright
+  // The name is shown when this is the set you are working on, either as the flags you are editing or
+  // as the route you just turned up to look at. Otherwise an ordinal, because a name per flag is
+  // clutter on a map whose job is showing monsters.
+  labelled := editing || style == .Route_Bright
+  alpha: u8 = 255
+  switch style {
+  case .Editing:
+    alpha = 255
+  case .Idle:
+    alpha = WAYPOINT_DIM_A
+  case .Route_Dim:
+    alpha = ROUTE_DIM_A
+  case .Route_Bright:
+    alpha = 255
+  }
+  base_col := route ? ROUTE_COL : WAYPOINT_COL
+  line_base := route ? ROUTE_LINE_COL : WAYPOINT_LINE_COL
+  line_col := line_base
+  line_col.a = u8(f32(line_base.a) * f32(alpha) / 255)
+
+  // Section index by first appearance, so the colours run in route order.
+  section_col :: proc(set: Waypoint_Set, section: string) -> (col: rl.Color, ok: bool) {
+    if section == "" {
+      return {}, false
+    }
+    n := 0
+    seen := make([dynamic]string, 0, len(ROUTE_SECTION_COLS), context.temp_allocator)
+    for point in set.waypoints {
+      if point.section == "" {
+        continue
+      }
+      known := false
+      for s in seen {
+        if s == point.section {
+          known = true
+          break
+        }
+      }
+      if known {
+        continue
+      }
+      if point.section == section {
+        return ROUTE_SECTION_COLS[n % len(ROUTE_SECTION_COLS)], true
+      }
+      append(&seen, point.section)
+      n += 1
+    }
+    return {}, false
+  }
 
   for i in 1 ..< len(set.waypoints) {
     a := radar_w2s(cam, scale, center, set.waypoints[i - 1].position[0], set.waypoints[i - 1].position[1])
@@ -1053,7 +1255,15 @@ radar_draw_waypoints :: proc(set: Waypoint_Set, editing: bool, hover: int, cam: 
   for point, i in set.waypoints {
     sp := radar_w2s(cam, scale, center, point.position[0], point.position[1])
     highlighted := editing && i == hover
-    col := highlighted ? WAYPOINT_SEL_COL : WAYPOINT_COL
+    col := highlighted ? WAYPOINT_SEL_COL : base_col
+    // A stop in a named section takes the section's hue, so a pocket reads as a region rather than as
+    // three flags that happen to be near each other. The hover highlight still wins - it is answering
+    // "which one would I grab", which outranks "what is this part of".
+    if !highlighted {
+      if sc, ok := section_col(set, point.section); ok {
+        col = sc
+      }
+    }
     col.a = alpha
     // The dot marks the actual world point; the pole rises from it, so the flag reads as "planted here"
     // rather than floating near here.
@@ -1065,9 +1275,17 @@ radar_draw_waypoints :: proc(set: Waypoint_Set, editing: bool, hover: int, cam: 
     if highlighted {
       radar_ring(sp, WAYPOINT_GRAB_PX, col, 1.5)
     }
-    // The ordinal always; the name only while editing, where it is the thing being edited. Outside the
-    // editor a name per flag is clutter on a map whose job is showing monsters.
-    label := editing ? fmt.ctprintf("%d %s", i + 1, waypoint_label(set, i)) : fmt.ctprintf("%d", i + 1)
+    // A HOLD is a ring around the stop - the stop grows a bit of ground you stand on. A JUMP is a
+    // chevron above the flag, pointing up, which is the one gesture that reads as "up" without a word.
+    if point.dwell > 0 {
+      radar_ring(sp, ROUTE_DWELL_R, col, 1.5)
+    }
+    if point.move == .Jump {
+      apex := rl.Vector2{sp.x, top.y - 5}
+      rl.DrawLineEx({apex.x - ROUTE_JUMP_PX * 0.5, apex.y + ROUTE_JUMP_PX * 0.6}, apex, 2, col)
+      rl.DrawLineEx(apex, {apex.x + ROUTE_JUMP_PX * 0.5, apex.y + ROUTE_JUMP_PX * 0.6}, 2, col)
+    }
+    label := labelled ? fmt.ctprintf("%d %s", i + 1, waypoint_label(set, i)) : fmt.ctprintf("%d", i + 1)
     radar_label(top.x + WAYPOINT_FLAG_PX + 3, top.y - 3, label, col)
   }
 }
@@ -1183,72 +1401,124 @@ sweep_seg_color :: proc(a, b: Sweep_Node) -> rl.Color {
   return PAINT_COL
 }
 
-// Draw one sweep lane, in two layers: the SWATH (per segment, a quad from prev +/- n*r to cur +/- n*r,
-// where n is the segment's 2D normal and r the brush width) and a CENTRELINE polyline on top. Edge-to-
-// edge quads tile without overlapping, so the swath reads as one flat translucent band instead of the
-// alpha-banded stack you'd get from drawing a disc per node; caps go on the head and tail only. A
-// segment's alpha is the dimmer of its two endpoints, so the erase front recedes smoothly.
+// Is a segment worth two triangles? The node list runs to SWEEP_MAX_NODES and most of a long lane is off
+// the map at any zoom. The margin lets a segment just past the edge still paint its swath into view.
+@(private = "file")
+sweep_seg_visible :: proc(a, b: rl.Vector2, fw, fh, margin: f32) -> bool {
+  return(
+    max(a.x, b.x) >= -margin &&
+    min(a.x, b.x) <= fw + margin &&
+    max(a.y, b.y) >= -margin &&
+    min(a.y, b.y) <= fh + margin \
+  )
+}
+
+// The offset from node <i> to the lane's left edge, in WORLD xz, MITRED against its neighbours.
 //
-// Runs in the UNLOCKED draw phase, so <nodes> must be a snapshot (the watcher reallocs the live list) -
-// see the temp clone in the UI-snapshot block. Off-screen segments are skipped: the node list can run
-// to SWEEP_MAX_NODES and only the visible slice is worth two triangles.
-radar_draw_sweep :: proc(nodes: []Sweep_Node, r: f32, cam: [2]f32, scale: f32, center: rl.Vector2, fw, fh: f32, now: i64) {
+// The first cut of this drew each segment's slab independently, prev +/- n*r to cur +/- n*r, and claimed
+// those tile edge-to-edge. They only do on a perfectly straight stroke. A painted lane resamples every
+// SWEEP_SAMPLE (1.5 units) while the slab is 2*attack_range wide - ten times wider than it is long - so a
+// hand's worth of wobble made every slab overlap a dozen of its neighbours, and at PAINT_SWATH_A each the
+// alpha stacked: the band came out as a fan of bright rotated slabs, notched on the outside of every turn.
+//
+// Averaging the two adjacent normals and stretching by 1/cos(theta/2) makes consecutive quads SHARE their
+// edge exactly, which closes the notch. <clamped> reports that the corner was too sharp to miter (the
+// exact miter runs to infinity at a hairpin) - the caller drops a round joint disc there instead, which is
+// the exact join and costs nothing in an opaque pass.
+@(private = "file")
+sweep_node_offset :: proc(nodes: []Sweep_Node, i: int, r: f32) -> (ox, oz: f32, clamped: bool) {
+  // The 2D normal (left of travel) of the segment a -> b, or ok=false for a degenerate one.
+  seg_normal :: proc(ax, az, bx, bz: f32) -> (nx, nz: f32, ok: bool) {
+    dx := bx - ax
+    dz := bz - az
+    l := math.sqrt(dx * dx + dz * dz)
+    if l < 1e-5 {
+      return 0, 0, false
+    }
+    return -dz / l, dx / l, true
+  }
+  in_x, in_z, has_in := f32(0), f32(0), false
+  out_x, out_z, has_out := f32(0), f32(0), false
+  if i > 0 {
+    in_x, in_z, has_in = seg_normal(nodes[i - 1].pos[0], nodes[i - 1].pos[2], nodes[i].pos[0], nodes[i].pos[2])
+  }
+  if i < len(nodes) - 1 {
+    out_x, out_z, has_out = seg_normal(nodes[i].pos[0], nodes[i].pos[2], nodes[i + 1].pos[0], nodes[i + 1].pos[2])
+  }
+  switch {
+  case has_in && has_out:
+    mx := in_x + out_x
+    mz := in_z + out_z
+    l := math.sqrt(mx * mx + mz * mz)
+    if l < 1e-4 {
+      return in_x * r, in_z * r, true // a 180-degree reversal has no miter at all - butt it and cap it
+    }
+    mx /= l
+    mz /= l
+    // cos(theta/2), theta being the turn: the miter has to be exactly this much longer than the half-width
+    // for the two slabs to meet. Both normals are the same distance off the bisector, so either will do.
+    half := mx * in_x + mz * in_z
+    floor := 1 / PAINT_MITER_MAX
+    if half < floor {
+      return mx * r * PAINT_MITER_MAX, mz * r * PAINT_MITER_MAX, true
+    }
+    return mx * r / half, mz * r / half, false
+  case has_in:
+    return in_x * r, in_z * r, false
+  case has_out:
+    return out_x * r, out_z * r, false
+  }
+  return 0, 0, false
+}
+
+// Composite one lane's SWATH into the currently bound render texture, OPAQUE.
+//
+// This is the whole fix for the banding. Overlapping geometry is unavoidable - a mitred strip still folds
+// over itself on the inside of a tight turn, and the joint discs sit on top of two quads by construction -
+// but drawn opaque into a cleared texture, overlap is free: the same colour overwrites itself, which is
+// exactly the union. One tinted blit then applies PAINT_SWATH_A once per pixel instead of once per quad.
+//
+// Only the FULL-ALPHA part goes in here. A node the circle has passed over fades out over SWEEP_FADE_NS,
+// and a single tinted blit cannot carry a per-node alpha; those segments are at most 600ms of lane behind
+// the erase front, so radar_draw_sweep draws that handful straight to the screen where the old stacking is
+// invisible. Runs in the UNLOCKED phase, so <nodes> must be a snapshot (the watcher reallocs the live one).
+radar_bake_sweep :: proc(nodes: []Sweep_Node, r: f32, cam: [2]f32, scale: f32, center: rl.Vector2, fw, fh: f32, now: i64) {
   if len(nodes) < 2 || r <= 0 {
     return
   }
-  margin := r * scale + 16 // a segment just off-screen can still paint its swath into view
-  visible :: proc(a, b: rl.Vector2, fw, fh, m: f32) -> bool {
-    return max(a.x, b.x) >= -m && min(a.x, b.x) <= fw + m && max(a.y, b.y) >= -m && min(a.y, b.y) <= fh + m
-  }
-  // swath
+  margin := r * scale + 16
   for i in 1 ..< len(nodes) {
     a := nodes[i - 1]
     b := nodes[i]
-    fade := min(sweep_node_alpha(a, now), sweep_node_alpha(b, now))
-    if fade <= 0 {
-      continue
+    if sweep_node_alpha(a, now) < 1 || sweep_node_alpha(b, now) < 1 {
+      continue // mid-fade: handed to the direct pass
     }
     sa := radar_w2s(cam, scale, center, a.pos[0], a.pos[2])
     sb := radar_w2s(cam, scale, center, b.pos[0], b.pos[2])
-    if !visible(sa, sb, fw, fh, margin) {
+    if !sweep_seg_visible(sa, sb, fw, fh, margin) {
       continue
     }
-    dx := b.pos[0] - a.pos[0]
-    dz := b.pos[2] - a.pos[2]
-    l := math.sqrt(dx * dx + dz * dz)
-    if l < 1e-4 {
-      continue
-    }
-    nx := -dz / l * r // 2D normal of the segment, scaled to the brush half-width
-    nz := dx / l * r
     col := sweep_seg_color(a, b)
-    col.a = u8(f32(PAINT_SWATH_A) * fade)
+    col.a = 255
+    ax, az, a_clamped := sweep_node_offset(nodes, i - 1, r)
+    bx, bz, b_clamped := sweep_node_offset(nodes, i, r)
     radar_fill_quad(
-      radar_w2s(cam, scale, center, a.pos[0] + nx, a.pos[2] + nz),
-      radar_w2s(cam, scale, center, b.pos[0] + nx, b.pos[2] + nz),
-      radar_w2s(cam, scale, center, b.pos[0] - nx, b.pos[2] - nz),
-      radar_w2s(cam, scale, center, a.pos[0] - nx, a.pos[2] - nz),
+      radar_w2s(cam, scale, center, a.pos[0] + ax, a.pos[2] + az),
+      radar_w2s(cam, scale, center, b.pos[0] + bx, b.pos[2] + bz),
+      radar_w2s(cam, scale, center, b.pos[0] - bx, b.pos[2] - bz),
+      radar_w2s(cam, scale, center, a.pos[0] - ax, a.pos[2] - az),
       col,
     )
-  }
-  // centreline (on top of the swath, so the route stays legible where the fill is faint)
-  for i in 1 ..< len(nodes) {
-    a := nodes[i - 1]
-    b := nodes[i]
-    fade := min(sweep_node_alpha(a, now), sweep_node_alpha(b, now))
-    if fade <= 0 {
-      continue
+    // Round joint where the corner was too sharp to miter. Drawn per SEGMENT end rather than once per
+    // node so a clamped node still gets its disc when its other segment was culled off-screen.
+    if a_clamped {
+      rl.DrawCircleV(sa, r * scale, col)
     }
-    sa := radar_w2s(cam, scale, center, a.pos[0], a.pos[2])
-    sb := radar_w2s(cam, scale, center, b.pos[0], b.pos[2])
-    if !visible(sa, sb, fw, fh, margin) {
-      continue
+    if b_clamped {
+      rl.DrawCircleV(sb, r * scale, col)
     }
-    col := sweep_seg_color(a, b)
-    col.a = u8(f32(PAINT_LINE_A) * fade)
-    rl.DrawLineEx(sa, sb, PAINT_LINE_W, col)
   }
-  // round caps at the head (first un-eaten node - the erase front) and the tail (the end of the lane)
+  // Round caps at the head (the first un-eaten node - the erase front) and the tail (the lane's end).
   head := -1
   for n, i in nodes {
     if !n.eaten {
@@ -1258,13 +1528,112 @@ radar_draw_sweep :: proc(nodes: []Sweep_Node, r: f32, cam: [2]f32, scale: f32, c
   }
   if head >= 0 {
     cap_col := PAINT_COL
-    cap_col.a = PAINT_SWATH_A
+    cap_col.a = 255
     rl.DrawCircleV(radar_w2s(cam, scale, center, nodes[head].pos[0], nodes[head].pos[2]), r * scale, cap_col)
     last := nodes[len(nodes) - 1]
     tail_col := sweep_seg_color(last, last)
-    tail_col.a = PAINT_SWATH_A
+    tail_col.a = 255
     rl.DrawCircleV(radar_w2s(cam, scale, center, last.pos[0], last.pos[2]), r * scale, tail_col)
   }
+}
+
+// The on-screen half of a lane: the fading tail of the swath, then the CENTRELINE over the whole thing so
+// the route stays legible where the fill is faint.
+//
+// <baked> says the full-alpha swath is already in the render texture and has been blitted, so only the
+// segments still fading need a fill. It is false when the texture could not be created at all, in which
+// case every segment is filled here - the same overlap the bake exists to avoid, but a visible lane beats
+// no lane.
+radar_draw_sweep :: proc(
+  nodes: []Sweep_Node,
+  r: f32,
+  cam: [2]f32,
+  scale: f32,
+  center: rl.Vector2,
+  fw, fh: f32,
+  now: i64,
+  baked: bool,
+) {
+  if len(nodes) < 2 || r <= 0 {
+    return
+  }
+  margin := r * scale + 16
+  for i in 1 ..< len(nodes) {
+    a := nodes[i - 1]
+    b := nodes[i]
+    fade := min(sweep_node_alpha(a, now), sweep_node_alpha(b, now))
+    if fade <= 0 || (baked && fade >= 1) {
+      continue
+    }
+    sa := radar_w2s(cam, scale, center, a.pos[0], a.pos[2])
+    sb := radar_w2s(cam, scale, center, b.pos[0], b.pos[2])
+    if !sweep_seg_visible(sa, sb, fw, fh, margin) {
+      continue
+    }
+    col := sweep_seg_color(a, b)
+    col.a = u8(f32(PAINT_SWATH_A) * fade)
+    ax, az, _ := sweep_node_offset(nodes, i - 1, r)
+    bx, bz, _ := sweep_node_offset(nodes, i, r)
+    radar_fill_quad(
+      radar_w2s(cam, scale, center, a.pos[0] + ax, a.pos[2] + az),
+      radar_w2s(cam, scale, center, b.pos[0] + bx, b.pos[2] + bz),
+      radar_w2s(cam, scale, center, b.pos[0] - bx, b.pos[2] - bz),
+      radar_w2s(cam, scale, center, a.pos[0] - ax, a.pos[2] - az),
+      col,
+    )
+  }
+  // centreline (over the swath either way - it is thin, so its own overlap is not visible)
+  for i in 1 ..< len(nodes) {
+    a := nodes[i - 1]
+    b := nodes[i]
+    fade := min(sweep_node_alpha(a, now), sweep_node_alpha(b, now))
+    if fade <= 0 {
+      continue
+    }
+    sa := radar_w2s(cam, scale, center, a.pos[0], a.pos[2])
+    sb := radar_w2s(cam, scale, center, b.pos[0], b.pos[2])
+    if !sweep_seg_visible(sa, sb, fw, fh, margin) {
+      continue
+    }
+    col := sweep_seg_color(a, b)
+    col.a = u8(f32(PAINT_LINE_A) * fade)
+    rl.DrawLineEx(sa, sb, PAINT_LINE_W, col)
+  }
+  if !baked { // the caps live in the bake; without one they still belong on the screen
+    head := -1
+    for n, i in nodes {
+      if !n.eaten {
+        head = i
+        break
+      }
+    }
+    if head >= 0 {
+      cap_col := PAINT_COL
+      cap_col.a = PAINT_SWATH_A
+      rl.DrawCircleV(radar_w2s(cam, scale, center, nodes[head].pos[0], nodes[head].pos[2]), r * scale, cap_col)
+      last := nodes[len(nodes) - 1]
+      tail_col := sweep_seg_color(last, last)
+      tail_col.a = PAINT_SWATH_A
+      rl.DrawCircleV(radar_w2s(cam, scale, center, last.pos[0], last.pos[2]), r * scale, tail_col)
+    }
+  }
+}
+
+// Keep <rt> the size of the window. Returns false when the texture could not be created, which is the
+// caller's cue to draw the swath straight to the screen instead (radar_draw_sweep's <baked>).
+radar_ensure_render_texture :: proc(rt: ^rl.RenderTexture2D, w, h: i32) -> bool {
+  if rt.id != 0 && rt.texture.width == w && rt.texture.height == h {
+    return true
+  }
+  if rt.id != 0 {
+    rl.UnloadRenderTexture(rt^)
+    rt^ = {}
+  }
+  if w <= 0 || h <= 0 {
+    return false
+  }
+  rt^ = rl.LoadRenderTexture(w, h)
+  return rt.id != 0
 }
 
 // Pick the collider box under a world point (inspect-mode hit test): the SMALLEST-footprint containing
@@ -1412,6 +1781,29 @@ cli_fxlaser :: proc(session: ^Session, args: []string) {
 // trail [on|off] - toggle the radar's fading player-path trail (a subtle breadcrumb behind the player
 // dot that fades out over distance). Length + fade are `set trail_len` / `set trail_fade`. Persisted
 // like sfx (attach-gated save: never overwrite a calibrated cfg with the pre-attach defaults).
+// route [on|off] - the OPEN OR RUNNING BEHAVIOUR'S route at full strength on the radar.
+//
+// Not a visibility toggle: the route is drawn faintly whatever this says, because "where is the bot
+// going to walk" is worth being able to glance at while farming. This turns it up and puts every named
+// stop's label on, which is what you want while you are working on the route rather than farming it.
+cli_route :: proc(session: ^Session, args: []string) {
+  switch {
+  case len(args) == 0:
+    session.layout.route_overlay_on = !session.layout.route_overlay_on
+  case len(args) == 1 && args[0] == "on":
+    session.layout.route_overlay_on = true
+  case len(args) == 1 && args[0] == "off":
+    session.layout.route_overlay_on = false
+  case:
+    fmt.eprintln("usage: route [on|off]   (the behaviour's route is always drawn faintly; this brings it up)")
+    return
+  }
+  if session.attached {
+    flyff_save_cfg(session.layout, flyff_cfg_path())
+  }
+  fmt.printfln("behaviour route overlay %s.", session.layout.route_overlay_on ? "FULL STRENGTH" : "faint")
+}
+
 cli_trail :: proc(session: ^Session, args: []string) {
   switch {
   case len(args) == 0:
@@ -1579,19 +1971,21 @@ cli_radar :: proc(session: ^Session, args: []string) {
   gui_init(session.layout.ui_scale)
   defer gui_shutdown()
 
-  // Audio lives with the window: the penya chime + kill zap can only play while the radar is open, which
-  // is exactly what we want. Synthesized once (no assets). Guards on IsAudioDeviceReady so a headless /
-  // no-device environment just stays silent (PlaySound on a zero Sound is a safe no-op regardless).
+  // Audio lives with the window: the penya sound + kill zap can only play while the radar is open, which
+  // is exactly what we want. The zap is synthesized; the penya sound is embedded money.wav played
+  // through a small voice pool (see Penya_Sfx). Guards on IsAudioDeviceReady so a headless / no-device
+  // environment just stays silent (PlaySound on a zero Sound is a safe no-op regardless).
   rl.InitAudioDevice()
   defer rl.CloseAudioDevice()
   audio_ok := rl.IsAudioDeviceReady()
-  snd_penya, snd_kill: rl.Sound
+  snd_kill: rl.Sound
+  penya_sfx: Penya_Sfx
   if audio_ok {
-    snd_penya = synth_penya_chime()
+    penya_sfx_load(&penya_sfx)
     snd_kill = synth_kill_zap()
     session.alert_sound = rl.LoadSound("uhoh.mp3")
   }
-  defer if audio_ok {rl.UnloadSound(snd_penya); rl.UnloadSound(snd_kill); rl.UnloadSound(session.alert_sound)}
+  defer if audio_ok {penya_sfx_unload(&penya_sfx); rl.UnloadSound(snd_kill); rl.UnloadSound(session.alert_sound)}
 
   scale := f32(3.0) // pixels per world unit; mouse wheel zooms
   cam := [2]f32{ppos[0], ppos[2]} // world point at screen center; right-drag pans, C recenters on player
@@ -1621,6 +2015,25 @@ cli_radar :: proc(session: ^Session, args: []string) {
   paint_wip: Sweep_Wip
   defer sweep_wip_free(&paint_wip)
   paint_active := false
+
+  // Off-screen buffer the lane's swath is composited in, kept at the window's size. WHY IT EXISTS: the
+  // swath is the union of one slab per 1.5-unit sample, each 2*attack_range wide, so on any bend the slabs
+  // overlap heavily - drawing them straight to the map at PAINT_SWATH_A stacked the alpha and the band
+  // came out as a fan of bright rotated slabs. Painted OPAQUE into a cleared texture, overlap is free, and
+  // one tinted blit applies the translucency once per pixel. See radar_bake_sweep.
+  paint_rt: rl.RenderTexture2D
+  defer if paint_rt.id != 0 {rl.UnloadRenderTexture(paint_rt)}
+
+  // The BEHAVIOUR'S route, cached for drawing. Radar-local and heap-owned across frames like poly_wip,
+  // and reloaded only when the NAME changes - the alternative is a file read every frame, which is what
+  // the browser's throttled directory scan exists to avoid for the same reason.
+  //
+  // It is deliberately NOT session.script.route_set: that one only exists while something is RUNNING,
+  // and the point of drawing the route is seeing it while you edit the behaviour that walks it.
+  route_preview: Waypoint_Set
+  route_preview_for := ""
+  defer waypoint_set_free(&route_preview)
+  defer delete(route_preview_for)
 
   // UI widget state (see gui.odin). Local, like poly_wip. Its pending strings + process rows are
   // heap-owned; freed on close (the per-frame drain frees the commands it runs).
@@ -1778,6 +2191,15 @@ cli_radar :: proc(session: ^Session, args: []string) {
       clear(&trail) // toggle off -> drop history so it can't reappear stale on re-enable
     }
 
+    // TAB toggles the farm-statistics page. Handled OUTSIDE the gate below on purpose: that gate counts
+    // an open page as "the UI owns this input", so putting TAB inside it would make a key that can open
+    // the page and never close it again. Still not while typing (a text field wants TAB), and not in
+    // Fence mode, where TAB already cycles the + / - / ! draw tag. Window-local view state like `mode`,
+    // so it is assigned here rather than enqueued - there is no session to tell about it.
+    if !typing && rl.IsKeyPressed(.TAB) && mode != .Fence {
+      ps.stats_open = !ps.stats_open
+    }
+
     // --- input: view controls + fence editor (both modes). Gated so the UI wins any click it wants. ---
     //
     // Two gates, not one. `!ui_owns_mouse && !typing` is "the UI does not want this input"; `live` is
@@ -1836,6 +2258,7 @@ cli_radar :: proc(session: ^Session, args: []string) {
       if rl.IsKeyPressed(.M) {panel_enqueue(&ps, "collmem")} // remember obstacles you have walked past
       if rl.IsKeyPressed(.H) {panel_enqueue(&ps, "hillshade")} // toggle terrain relief (deferred like jump)
       if rl.IsKeyPressed(.N) {panel_enqueue(&ps, "nowalk")} // toggle the no-walk overlay (same, deferred)
+      if rl.IsKeyPressed(.P) {panel_enqueue(&ps, "route")} // bring the behaviour's route up to full strength
       if rl.IsKeyPressed(.SPACE) && mode != .Fence {panel_enqueue(&ps, "jump")} // jump (deferred like every UI action)
       if mode != .Waypoint {
         waypoint_grab = -1 // leaving the mode mid-drag must not leave a flag stuck to the cursor
@@ -2146,13 +2569,21 @@ cli_radar :: proc(session: ^Session, args: []string) {
       kill_watch_tick(session, time.now()._nsec)
     }
     now_ev := time.now()._nsec
-    play_chime := false
+    // A whole frame's pops become ONE voice, so a five-corpse pull cannot stack five copies of a 1.2s
+    // sample on top of each other. The count and the mean position shape that one voice instead: bigger
+    // pull, slightly higher and louder; and it is panned towards where the money actually landed.
+    penya_batch := 0
+    penya_centre: [3]f32
     for ev in session.penya_events {
       if ev.seq > penya_seen {
         append(&pops, Penya_Pop{amount = ev.amount, t = now_ev, pos = ev.pos})
         penya_seen = ev.seq
-        play_chime = true
+        penya_batch += 1
+        penya_centre += ev.pos
       }
+    }
+    if penya_batch > 0 {
+      penya_centre /= f32(penya_batch)
     }
     play_zap := false
     for ev in session.kill_events {
@@ -2163,7 +2594,12 @@ cli_radar :: proc(session: ^Session, args: []string) {
       }
     }
     if audio_ok && L.sfx_on {
-      if play_chime {rl.PlaySound(snd_penya)}
+      if penya_batch > 0 {
+        // Pan from where it landed relative to the view centre, in screen space so it agrees with what
+        // you are looking at rather than with the world axes.
+        screen := radar_w2s(cam, scale, center, penya_centre[0], penya_centre[2])
+        penya_sfx_play(&penya_sfx, penya_batch, (screen.x - center.x) / max(center.x, 1), L.sfx_volume)
+      }
       if play_zap {rl.PlaySound(snd_kill)}
     }
 
@@ -2217,6 +2653,7 @@ cli_radar :: proc(session: ^Session, args: []string) {
       attack_range  = L.attack_range,
       fence_active  = session.fence.active,
       fence_shapes  = len(session.fence.shapes),
+      fence_name    = strings.clone(session.fence.name, context.temp_allocator),
       player_have   = live && player != 0,
       player_pos    = ppos,
       alert         = session.alert, // POD, copied whole - see gui_alert_overlay
@@ -2227,7 +2664,13 @@ cli_radar :: proc(session: ^Session, args: []string) {
     {
       rows := make([dynamic]Gui_Waypoint_Row, 0, len(session.waypoint_set.waypoints), context.temp_allocator)
       for point in session.waypoint_set.waypoints {
-        append(&rows, Gui_Waypoint_Row{name = strings.clone(point.name, context.temp_allocator), position = point.position})
+        append(&rows, Gui_Waypoint_Row {
+          name = strings.clone(point.name, context.temp_allocator),
+          position = point.position,
+          jump = point.move == .Jump,
+          dwell = point.dwell,
+          section = strings.clone(point.section, context.temp_allocator),
+        })
       }
       gf.waypoint_rows = rows[:]
       gf.waypoint_count = len(rows)
@@ -2241,11 +2684,88 @@ cli_radar :: proc(session: ^Session, args: []string) {
       }
       gf.waypoint_can_undo = len(session.waypoint_undo) > 0
       gf.waypoint_can_redo = len(session.waypoint_redo) > 0
+      gf.waypoint_once = session.waypoint_set.once
+      srows := make([dynamic]Gui_Section_Row, 0, len(session.waypoint_set.sections), context.temp_allocator)
+      // Every section that HAS stops, not only the ones carrying a repeat: the panel is where you set a
+      // repeat, so it has to list the sections that do not have one yet.
+      for point in session.waypoint_set.waypoints {
+        if point.section == "" {
+          continue
+        }
+        known := false
+        for s in srows {
+          if s.name == point.section {
+            known = true
+            break
+          }
+        }
+        if known {
+          continue
+        }
+        append(&srows, Gui_Section_Row {
+          name = strings.clone(point.section, context.temp_allocator),
+          repeat = waypoint_section_repeat(session.waypoint_set, point.section),
+        })
+      }
+      gf.waypoint_sections = srows[:]
+    }
+    // THE BEHAVIOUR'S ROUTE, for the overlay. Which one: whatever is RUNNING, else whatever the editor
+    // has open - the running behaviour wins because seeing where the bot is actually walking beats
+    // seeing where a document you have not started yet would. Reloaded only when the name changes, so
+    // the common case is one string compare.
+    {
+      want := ""
+      if session.script.active {
+        want = session.script.route
+      } else if ps.ed.open {
+        want = ps.ed.doc.route
+      }
+      if want != route_preview_for {
+        waypoint_set_free(&route_preview)
+        delete(route_preview_for)
+        route_preview_for = strings.clone(want)
+        if want != "" {
+          if set, ok := waypoint_read(want); ok {
+            route_preview = set
+          }
+        }
+      }
+      gf.route_name = strings.clone(want, context.temp_allocator)
+      gf.route_overlay_on = L.route_overlay_on
     }
     // Leaderboards (leaderboard.odin). The scalars are unconditional - the toolbar trophy reports the
     // live run in its tooltip whether or not the dialog is up - and cost nothing (they are already-held
     // fields plus two arithmetic helpers). The allocating four are gated on the dialog: lb_board is
     // mutated by the async fetch worker, so the draw phase must never see the live one.
+    // Session farm statistics (stats.odin). Unconditional and cheap: the widget is on screen every
+    // frame, and the series is a 120-entry POD array that costs one memcpy to carry. The species rows
+    // allocate, so they are page-gated - and sorted HERE, under the lock, because a map has no order
+    // and the draw phase must not be the thing that decides one from data it does not own.
+    {
+      now_stats := time.now()._nsec
+      gf.stats_on = L.stats_on
+      gf.stats_have = session.stats.started_at != 0
+      gf.stats_clock_running = stats_clock_running(session, now_stats)
+      gf.stats_kills = session.stats.kills
+      gf.stats_penya = session.stats.penya
+      gf.stats_elapsed_seconds = int(stats_elapsed(session.stats, now_stats) / 1_000_000_000)
+      gf.stats_kills_per_minute = stats_kills_per_minute(session.stats, now_stats)
+      gf.stats_penya_per_minute = stats_penya_per_minute(session.stats, now_stats)
+      gf.stats_series = stats_series(session.stats, now_stats)
+      gf.stats_peak_kills_per_minute = stats_peak_kills_per_minute(gf.stats_series)
+      if gf.stats_have {
+        gf.stats_since_last_kill_seconds = int(max(now_stats - session.stats.last_kill_at, 0) / 1_000_000_000)
+      }
+      if ps.stats_open {
+        rows := make([dynamic]Gui_Stats_Species_Row, 0, len(session.stats.by_name), context.temp_allocator)
+        for name, count in session.stats.by_name {
+          append(&rows, Gui_Stats_Species_Row{name = strings.clone(name, context.temp_allocator), kills = count})
+        }
+        slice.sort_by(rows[:], proc(a, b: Gui_Stats_Species_Row) -> bool {return a.kills > b.kills})
+        gf.stats_species = rows[:]
+      }
+    }
+
     gf.leaderboard_configured = L.leaderboard_url != ""
     gf.leaderboard_recording = session.lb_run.active
     gf.leaderboard_has_run = session.lb_run.active || session.lb_run.start_ns != 0
@@ -2366,11 +2886,36 @@ cli_radar :: proc(session: ^Session, args: []string) {
     if sweep_on_s {
       sweep_nodes_s = slice.clone(session.sweep_path[:], context.temp_allocator)
     }
+    // aoe_roam's ground zones. CLONED for the same reason as the sweep lane: the watcher thread appends
+    // to and rewrites the live array from act_aoe_roam_poll, and the draw below runs after we unlock.
+    // Drawing these is the only way to SEE whether the placement is doing its job - the verb's whole
+    // claim is that consecutive zones do not overlap, and a picture says that at a glance.
+    aoe_zones_s := slice.clone(session.aoe_zones[:], context.temp_allocator)
 
     // Release exec_mutex for the draw/present so the watcher thread can run auto_tick this frame. All
     // session reads below (session.fence.shapes) have no concurrent writer: the radar's own fence writes
     // are above (locked) and the watcher only reads the fence.
     sync.mutex_unlock(&session.exec_mutex)
+
+    // Composite the lane's swath off-screen (see paint_rt). BEFORE BeginDrawing on purpose: BeginTextureMode
+    // rebinds the framebuffer and flushes raylib's batch, and doing that in the middle of the map layer
+    // costs two extra flushes a frame for nothing. Reads only the snapshot cloned above and paint_wip,
+    // which is radar-local - so the unlock above is not a problem.
+    paint_baked := false
+    if sweep_on_s || len(paint_wip.nodes) > 1 {
+      if radar_ensure_render_texture(&paint_rt, i32(fw), i32(fh)) {
+        rl.BeginTextureMode(paint_rt)
+        rl.ClearBackground(rl.Color{0, 0, 0, 0})
+        if sweep_on_s {
+          radar_bake_sweep(sweep_nodes_s, L.attack_range, cam, scale, center, fw, fh, now_frame)
+        }
+        if len(paint_wip.nodes) > 1 {
+          radar_bake_sweep(paint_wip.nodes[:], L.attack_range, cam, scale, center, fw, fh, now_frame)
+        }
+        rl.EndTextureMode()
+        paint_baked = true
+      }
+    }
 
     // --- draw --- (bare block so tracy.ZoneN("Radar_Draw") scopes the whole present; inner code
     // keeps its existing indentation - the braces exist only to bound the profiling zone)
@@ -2421,11 +2966,16 @@ cli_radar :: proc(session: ^Session, args: []string) {
     // sweep lane: the armed route (snapshot) and, over it, the stroke currently being painted. Drawn in
     // this layer - i.e. UNDER the attack-range ring, the trail and every blip - so a lane never hides a
     // mob. Brush width is the live attack_range, so dragging the slider re-widens the paint immediately.
+    if paint_baked {
+      // The whole swath, its alpha applied once. Flipped source height is raylib's y-convention for a
+      // render texture; the WHITE-with-alpha tint is what turns the opaque bake translucent.
+      rl.DrawTextureRec(paint_rt.texture, {0, 0, fw, -fh}, {0, 0}, rl.Color{255, 255, 255, PAINT_SWATH_A})
+    }
     if sweep_on_s {
-      radar_draw_sweep(sweep_nodes_s, L.attack_range, cam, scale, center, fw, fh, now_frame)
+      radar_draw_sweep(sweep_nodes_s, L.attack_range, cam, scale, center, fw, fh, now_frame, paint_baked)
     }
     if len(paint_wip.nodes) > 1 {
-      radar_draw_sweep(paint_wip.nodes[:], L.attack_range, cam, scale, center, fw, fh, now_frame)
+      radar_draw_sweep(paint_wip.nodes[:], L.attack_range, cam, scale, center, fw, fh, now_frame, paint_baked)
     }
     // eraser hover: highlight the shape a click would delete
     if mode == .Fence && tool == .Eraser {
@@ -2462,11 +3012,36 @@ cli_radar :: proc(session: ^Session, args: []string) {
       }
     }
 
-    // waypoint route: the ordered flags and the path between them. Drawn in this layer - over the fence
+    // waypoint routes: the ordered flags and the path between them. Drawn in this layer - over the fence
     // and the sweep lane, under the range ring, the trail and every blip - so a route never hides a mob.
+    //
+    // TWO of them, and in this order. The BEHAVIOUR'S route goes down first, in violet and faint: it is
+    // where the bot will walk, which is background while you are doing anything else. The EDITING set
+    // goes on top in amber, because those are the flags a click would move and they must never be
+    // ambiguous. When they are the same route the editing copy simply covers it.
+    //
     // Reading session.waypoint_set unlocked is safe for the same reason session.fence.shapes is: the only
     // writer is this window's own input phase, which ran above the unlock.
-    radar_draw_waypoints(session.waypoint_set, mode == .Waypoint, waypoint_hover, cam, scale, center)
+    if len(route_preview.waypoints) > 0 {
+      radar_draw_waypoints(route_preview, L.route_overlay_on ? .Route_Bright : .Route_Dim, -1, cam, scale, center)
+    }
+    radar_draw_waypoints(session.waypoint_set, mode == .Waypoint ? .Editing : .Idle, waypoint_hover, cam, scale, center)
+
+    // GROUND ZONES dropped by aoe_roam, newest brightest. Each fades out over its own lifetime, so what
+    // you see is what is still burning - and two rings that overlap are the verb failing at the one thing
+    // it exists to do. Drawn under the range ring and the blips: this is ground, not a thing.
+    if len(aoe_zones_s) > 0 {
+      now_ns := time.now()._nsec
+      for z in aoe_zones_s {
+        age := f32(now_ns - z.t) / f32(AOE_ZONE_DRAW_NS)
+        if age >= 1 {
+          continue
+        }
+        c := radar_w2s(cam, scale, center, z.pos[0], z.pos[2])
+        fade := u8((1 - age) * 150)
+        rl.DrawCircleLinesV(c, AOE_ZONE_DRAW_RADIUS * scale, rl.Color{AOE_ZONE_COL.r, AOE_ZONE_COL.g, AOE_ZONE_COL.b, fade})
+      }
+    }
 
     // attack_range ring - your configured reach around the player (drives the picker; 'set attack_range').
     // `live`-gated like the dot below: offline ppos is {0,0,0}, and a reach ring around a character who

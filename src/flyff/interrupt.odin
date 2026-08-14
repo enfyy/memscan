@@ -117,7 +117,7 @@ armed_watcher_reload :: proc(session: ^Session) {
       }
       g.why = !dok \
       ? strings.clone("no behaviour by that name (or it would not parse)") \
-      : strings.clone("it has no rules - a global interrupt is a rule list, and this one is empty (a graph chart cannot be armed any more)")
+      : strings.clone("it has no rules - an always-on behaviour is a rule list, and this one is empty (a graph chart cannot be armed any more)")
       session.armed_watchers[session.armed_watcher_count] = g
       session.armed_watcher_count += 1
       continue
@@ -185,7 +185,7 @@ armed_watcher_set_enabled :: proc(session: ^Session, name: string, on: bool) -> 
       return false
     }
     if int(L.interrupts_n) >= FLYFF_MAX_INTERRUPTS {
-      fmt.eprintfln("interrupt: %d are already enabled, which is the cap - turn one off first.", FLYFF_MAX_INTERRUPTS)
+      fmt.eprintfln("alwayson: %d are already on, which is the cap - turn one off first.", FLYFF_MAX_INTERRUPTS)
       return false
     }
     n := min(len(name), FLYFF_IRQ_NAME_MAX - 1)
@@ -242,7 +242,7 @@ globals_tick :: proc(ctx: ^Behaviour_Context) -> bool {
     case .Running:
       return true
     case .Done, .Aborted:
-      script_trace(session, g.id, .Note, "interrupt '%s' finished", g.doc)
+      script_trace(session, g.id, .Note, "always-on '%s' finished", g.doc)
       session.global_active = -1
       session.global_pc = 0
       session.global_entered = false
@@ -281,9 +281,9 @@ globals_tick :: proc(ctx: ^Behaviour_Context) -> bool {
   session.global_active = winner
   session.global_pc = 0
   session.global_entered = false
-  fmt.printf("\n[interrupt] %s fired (%s)\n", g.doc, g.label)
+  fmt.printf("\n[always on] %s fired (%s)\n", g.doc, g.label)
   fmt.print("memscan> ")
-  script_trace(session, g.id, .Note, "INTERRUPT '%s': %s", g.doc, g.label)
+  script_trace(session, g.id, .Note, "ALWAYS ON '%s': %s", g.doc, g.label)
   return true // one per tick, first match wins
 }
 
@@ -303,11 +303,14 @@ globals_stop :: proc(ctx: ^Behaviour_Context) {
 
 // --- CLI ------------------------------------------------------------------------------------------
 
-// interrupt                  -> list them
-// interrupt on <name>        -> enable (persisted)
-// interrupt off <name>       -> disable
-// interrupt reload           -> re-read the files (after editing one outside the editor)
-// interrupt test <name>      -> run its body now, ignoring the trigger
+// Spelled `alwayson` at the prompt, which is what the UI calls this on every surface; `interrupt` and
+// `irq` still reach it (see module.odin) because that is what every older note says.
+//
+// alwayson                  -> list them
+// alwayson on <name>        -> enable (persisted)
+// alwayson off <name>       -> disable
+// alwayson reload           -> re-read the files (after editing one outside the editor)
+// alwayson test <name>      -> run its body now, ignoring the WHEN
 cli_interrupt :: proc(session: ^Session, args: []string) {
   if len(args) == 0 || args[0] == "list" {
     armed_watcher_print_list(session)
@@ -316,24 +319,24 @@ cli_interrupt :: proc(session: ^Session, args: []string) {
   switch args[0] {
   case "on", "enable":
     if len(args) < 2 {
-      fmt.eprintln("usage: interrupt on <name>   ('interrupt list' shows what's available)")
+      fmt.eprintln("usage: alwayson on <name>   ('alwayson list' shows what's available)")
       return
     }
     name := args[1]
     doc, ok := bhv_open(name)
     if !ok {
-      fmt.eprintfln("interrupt on: no behaviour named '%s'. 'script list' shows what's available.", name)
+      fmt.eprintfln("alwayson on: no behaviour named '%s'. 'script list' shows what's available.", name)
       return
     }
     rules := len(doc.rules)
     behaviour_doc_free(&doc)
     if rules == 0 {
-      fmt.eprintfln("interrupt on: '%s' has no rules, so there is nothing to arm.", name)
-      fmt.eprintln("  a global interrupt is a rule list: give it a WHEN and what to DO about it.")
+      fmt.eprintfln("alwayson on: '%s' has no rules, so there is nothing to arm.", name)
+      fmt.eprintln("  an always-on behaviour is a rule list: give it a WHEN and what to DO about it.")
       return
     }
     if !armed_watcher_set_enabled(session, name, true) {
-      fmt.printfln("interrupt: '%s' is already on.", name)
+      fmt.printfln("alwayson: '%s' is already on.", name)
       return
     }
     flyff_save_cfg(session.layout, flyff_cfg_path())
@@ -341,30 +344,30 @@ cli_interrupt :: proc(session: ^Session, args: []string) {
     for i in 0 ..< session.armed_watcher_count {
       g := &session.armed_watchers[i]
       if g.doc == name && g.ok {
-        fmt.printfln("interrupt: '%s' ARMED on %s.", name, armed_watcher_condition_text(g.condition))
+        fmt.printfln("alwayson: '%s' ARMED on %s.", name, armed_watcher_condition_text(g.condition))
       }
     }
 
   case "off", "disable":
     if len(args) < 2 {
-      fmt.eprintln("usage: interrupt off <name>")
+      fmt.eprintln("usage: alwayson off <name>")
       return
     }
     if !armed_watcher_set_enabled(session, args[1], false) {
-      fmt.eprintfln("interrupt off: '%s' is not on.", args[1])
+      fmt.eprintfln("alwayson off: '%s' is not on.", args[1])
       return
     }
     flyff_save_cfg(session.layout, flyff_cfg_path())
-    fmt.printfln("interrupt: '%s' off.", args[1])
+    fmt.printfln("alwayson: '%s' off.", args[1])
 
   case "reload":
     armed_watcher_reload(session)
-    fmt.printfln("interrupt: re-read %d file(s).", session.armed_watcher_count)
+    fmt.printfln("alwayson: re-read %d file(s).", session.armed_watcher_count)
     armed_watcher_print_list(session)
 
   case "test", "fire":
     if len(args) < 2 {
-      fmt.eprintln("usage: interrupt test <name>   (runs its body now, ignoring the trigger)")
+      fmt.eprintln("usage: alwayson test <name>   (runs its body now, ignoring the WHEN)")
       return
     }
     // Force the first row of <name> to take control, ignoring its condition. It has to be ENABLED -
@@ -377,17 +380,17 @@ cli_interrupt :: proc(session: ^Session, args: []string) {
       }
     }
     if idx < 0 {
-      fmt.eprintfln("interrupt test: '%s' is not armed - 'interrupt on %s' first.", args[1], args[1])
+      fmt.eprintfln("alwayson test: '%s' is not armed - 'alwayson on %s' first.", args[1], args[1])
       return
     }
     session.global_active = idx
     session.global_pc = 0
     session.global_entered = false
     session.armed_watchers[idx].condition_state.latched = true // it has been serviced; do not re-fire on the edge
-    fmt.printfln("interrupt: running '%s' now (%s).", args[1], session.armed_watchers[idx].label)
+    fmt.printfln("alwayson: running '%s' now (%s).", args[1], session.armed_watchers[idx].label)
 
   case:
-    fmt.eprintfln("interrupt: unknown subcommand '%s'", args[0])
+    fmt.eprintfln("alwayson: unknown subcommand '%s'", args[0])
     fmt.eprintln("  list | on <name> | off <name> | reload | test <name>")
   }
 }
@@ -417,7 +420,7 @@ bhv_rule_count :: proc(name: string) -> int {
 }
 
 armed_watcher_print_list :: proc(session: ^Session) {
-  fmt.println("always watching (armed whatever else is running):")
+  fmt.println("always on (read above whatever else is running):")
   if session.armed_watcher_count == 0 {
     fmt.println("  (nothing armed)")
   }
@@ -447,13 +450,13 @@ armed_watcher_print_list :: proc(session: ^Session) {
     }
     fmt.printfln("  off  %-16s %d rule(s)", name, n)
   }
-  fmt.println("  'interrupt on <name>' arms one, and 'interrupt test <name>' runs its top rule right now.")
+  fmt.println("  'alwayson on <name>' arms one, and 'alwayson test <name>' runs its top rule right now.")
   fmt.println("  One edge-triggered rule is the usual shape: a whole farm loop armed here would never hand the tick back.")
 }
 
 // The `status full` detail section (see cli_status_behaviour).
 cli_status_interrupts :: proc(session: ^Session) {
-  fmt.printfln("  always watching: %d watcher(s)", session.armed_watcher_count)
+  fmt.printfln("  always on: %d behaviour(s)", session.armed_watcher_count)
   for i in 0 ..< session.armed_watcher_count {
     g := &session.armed_watchers[i]
     if g.ok {

@@ -133,10 +133,33 @@ Script_Run :: struct {
   // --- the rule list (script_rules.odin) ---------------------------------------------------------
   rules:          [dynamic]Rule, // owned; taken from the document at rules_begin
   route:          string, // owned; the .waypoints set `patrol` walks, or ""
-  // Which stop of that route is next. ON THE RUN, not in the program - that is the design's "state
-  // moves into the world": an interrupting kill resumes the route where it left off instead of
-  // restarting it, and there is no program counter parked in a chain of 45 walk_to nodes to explain.
+  // The route itself, LOADED ONCE at rules_begin and owned by the run. It used to be read off disk in
+  // act_patrol_start, i.e. once per leg; holding it is what makes `at stop` and `in section`
+  // affordable, since a condition is asked every tick rather than every stop.
+  //
+  // A route edited while a behaviour runs therefore does not take effect until it is re-run, which is
+  // the same rule the rules themselves follow (the editor says "it is running the SAVED version").
+  route_set:      Waypoint_Set, // owned
+  // The stop being walked to. ON THE RUN, not in the program - that is the design's "state moves into
+  // the world": an interrupting kill resumes the route where it left off instead of restarting it, and
+  // there is no program counter parked in a chain of 45 walk_to nodes to explain.
+  //
+  // IT ADVANCES ON ARRIVAL, not at set-off, and that is load-bearing. Advancing early meant a leg that
+  // gave up had already moved on, so a character jammed at stop 12 set off for 13 having never been to
+  // 12 - usually on a line back through whatever blocked it. A stop is owed until it is reached or its
+  // attempt budget runs out.
   route_stop:     int,
+  // How many times the section route_stop belongs to has already been walked. Reset when the cursor
+  // leaves the section; see waypoint_route_advance, which owns the whole rule.
+  route_pass:     int,
+  // Failed LEGS at route_stop. Per-run rather than per-step because a step's scratch is torn down every
+  // time something more urgent interrupts the walk - so a stop next to a mob spawn would retry its
+  // recovery ladder forever with a per-step count. Reset on arrival.
+  route_attempts: int,
+  // A `once` route has been walked to the end. Latched here rather than derived, because the cursor
+  // alone cannot tell arriving at the last stop from arriving at it again - see the note on
+  // waypoint_walk_for_test. `patrol` fails from here on, and the `route_done` condition reads it.
+  route_done:     bool,
   // Which rule has control, -1 when none. Not zero: a zeroed Script_Run would otherwise claim rule 0
   // is running before anything has arbitrated, so rules_begin sets it explicitly.
   active_rule:    int,
@@ -144,6 +167,17 @@ Script_Run :: struct {
   // WITHIN the active rule's steps, so everything that reports on a run keeps working unchanged.
   rule_frames:    [SCRIPT_MAX_FRAMES]Rule_Frame,
   rule_depth:     int,
+  // "The step that just failed CHANGED SOMETHING, so retrying is not the same question again."
+  //
+  // Set by a verb on its way out of a failure it made progress through - `kill` giving up on a mob
+  // blacklists that mob, so the very next pick provably cannot choose it - and read once by
+  // rules_finish_current, which then skips the abort backoff. See RULE_ABORT_BACKOFF_NS for why the
+  // backoff exists at all and why this is the one honest exemption from it.
+  //
+  // A flag on the run rather than a Step_Status variant because it is a detail of ONE failure rather
+  // than a third kind of outcome: every switch over Step_Status would have to grow an arm that almost
+  // all of them would answer the same way.
+  abort_made_progress: bool,
 }
 
 // --- the run trace -----------------------------------------------------------------------------
@@ -154,7 +188,7 @@ Script_Run :: struct {
 // run the instant a program ends, which is exactly the moment you want to read the last few rows. The
 // console carries the same information - every site that traces already printed - but the console is
 // not where somebody working in the node editor is looking, and that gap is what made a chart that
-// dies on its second node look like a chart that never started. See the trace strip in gui_nodes.odin.
+// dies on its second node look like a chart that never started. See the trace strip in gui_editor.odin.
 //
 // POD ON PURPOSE: a fixed byte buffer rather than an owned string. Rows are written on the watcher
 // tick, read by the GUI snapshot under exec_mutex, and copied BY VALUE into Gui_Frame - three parties,
@@ -255,6 +289,7 @@ script_run_free :: proc(run: ^Script_Run) {
   delete(run.cand_dens)
   delete(run.name)
   delete(run.route)
+  waypoint_set_free(&run.route_set)
   delete(run.last_line)
   run^ = {}
 }
@@ -329,7 +364,7 @@ script_write_params :: proc(b: ^strings.Builder, spec: []Param_Spec, nums: [4]f6
       }
       ni += 2
       si += 1
-    case .Str, .Names, .Mob, .Key, .Var_Name, .Choice, .Chart_Name:
+    case .Str, .Names, .Mob, .Key, .Var_Name, .Choice, .Chart_Name, .Interaction_Name:
       strings.write_string(b, " ")
       // Quote anything with whitespace or a comma so the round-trip re-parses identically - and an
       // EMPTY string too, which is the case that actually bit. Written bare it is not a short

@@ -286,10 +286,18 @@ sweep_arm :: proc(session: ^Session, w: ^Sweep_Wip) -> bool {
     // like the validation simply missed it.
     line = fmt.tprintf("%s, %d under props (kept - you walk under canopies)", line, soft)
   }
-  if !session.auto_on {
-    line = fmt.tprintf("%s - run 'auto' to start sweeping", line)
-  }
   fmt.println(line)
+  driver, drives, running := sweep_driver(session)
+  switch {
+  case !running:
+    fmt.println("  nothing is running to drive it - 'script run sweep', or add these two rows to the behaviour you farm with:")
+    sweep_print_rule_hint()
+  case drives:
+    fmt.printfln("  '%s' is running and will drive it.", driver)
+  case:
+    fmt.printfln("  '%s' is running, but no rule in it reacts to a painted lane - so nothing will drive it. Add, above its last row:", driver)
+    sweep_print_rule_hint()
+  }
   if !terrain_ready(session) {
     fmt.println("  note: terrain isn't calibrated ('worldscan'), so the lane was validated against placed objects only.")
   }
@@ -297,6 +305,44 @@ sweep_arm :: proc(session: ^Session, w: ^Sweep_Wip) -> bool {
     fmt.println("  note: stepping along the lane needs 'findmove' - until then the paint only erases where you walk yourself.")
   }
   return true
+}
+
+// --- who will drive the lane --------------------------------------------------------------------
+
+// Before the rule-list cutover this question had no answer worth asking: a painted lane was walked by a
+// branch near the top of auto_tick, so painting one while `auto` ran simply worked. A lane is now driven
+// by the `sweep_lane` block, which means it is driven only if the behaviour you happen to be running
+// PLACES that block - and `auto.bhv` is one row, `always -> kill`. A lane armed into that behaviour sits
+// there doing nothing, which is exactly the "I painted a path and nothing happened" report.
+//
+// So the tool has to look, rather than repeat the pre-cutover sentence. Reads the RUN's rules (the saved
+// copy the behaviour was started from), not the document on disk - that is the program actually
+// executing, and the editor already says as much when the two differ. Caller holds exec_mutex.
+sweep_driver :: proc(session: ^Session) -> (name: string, drives: bool, running: bool) {
+  if !session.script.active {
+    return "", false, false
+  }
+  for &rule in session.script.rules {
+    if !rule.enabled {
+      continue // a switched-off row is not going to drive anything
+    }
+    for &step in rule.steps {
+      if step.op == .Action && step.action.kind == .Sweep_Lane {
+        return session.script.name, true, true
+      }
+    }
+  }
+  return session.script.name, false, true
+}
+
+// The two rows a behaviour needs before a painted lane means anything, printed as prose so they can be
+// followed straight into the rule editor. THE ORDER IS THE WHOLE RULE and is the same lesson bh_sweep
+// carries: `sweep_lane` returns Running while it owns the tick, so without a higher row nothing ever
+// fights what is standing in the circle - and the lane row has to sit above the plain `kill`, because
+// the full ladder is distance-unbounded and would walk straight off the route.
+sweep_print_rule_hint :: proc() {
+  fmt.println("      WHEN a lane is painted AND a monster is in range   DO kill (in range)")
+  fmt.println("      WHEN a lane is painted                             DO drive the lane")
 }
 
 // --- live lane state --------------------------------------------------------------------------
@@ -520,9 +566,13 @@ sweep_print_status :: proc(session: ^Session) {
   }
   pct, left, nodes_left := sweep_progress(session)
   total := sweep_len(session.sweep_path[:])
-  state := "armed (auto is off - 'auto' to start sweeping)"
-  if session.auto_on {
+  driver, drives, running := sweep_driver(session)
+  state := "armed - nothing is running to drive it"
+  switch {
+  case drives:
     state = session.sweep_walking ? "WALKING the lane" : "clearing the circle"
+  case running:
+    state = fmt.tprintf("armed - '%s' is running, but no rule in it reacts to a painted lane", driver)
   }
   fmt.printfln("sweep: %s", state)
   fmt.printfln(
@@ -539,6 +589,10 @@ sweep_print_status :: proc(session: ^Session) {
   }
   if soft > 0 {
     fmt.printfln("  %d nodes thread under a tree/rock silhouette (kept on purpose - see 'sweep' in help); drawn olive on the radar.", soft)
+  }
+  if !drives {
+    fmt.println("  the lane needs a rule to drive it - 'script run sweep', or add these two rows to the behaviour you farm with:")
+    sweep_print_rule_hint()
   }
   fmt.println("  only mobs already inside attack_range are eligible while a lane is armed. 'sweep off' to drop it.")
   if !moveto_configured(session) {

@@ -34,9 +34,40 @@ WAYPOINT_EXT :: ".waypoints"
 // handful of positions and names, so a whole-set clone is far cheaper than being clever.
 WAYPOINT_UNDO_MAX :: 32
 
+// How you get to a stop. Walk is 0 on purpose: a zeroed Waypoint, and therefore every waypoint in
+// every file written before this field existed, is a plain walk.
+Waypoint_Move :: enum u8 {
+  Walk,
+  Jump,
+}
+
 Waypoint :: struct {
   position: [2]f32, // world (x, z)
   name:     string, // owned; "" means unnamed - waypoint_label falls back to the ordinal
+  move:     Waypoint_Move,
+  // Seconds to stand still on arrival before walking on. 0 is the old behaviour.
+  //
+  // This is the answer to "the scan needs longer here", and it is a better one than walking a small
+  // circle: the rule list is re-read every tick while a step runs, so a monster appearing during a
+  // dwell interrupts it on that tick, where re-walking a pocket has you moving when you wanted to be
+  // looking. Section repeats exist too - see Route_Section - but reach for this first.
+  dwell:    f32,
+  section:  string, // owned; "" = not in a section
+}
+
+// A named run of consecutive stops, and how many times the route walks it before carrying on.
+//
+// MEMBERSHIP LIVES ON THE STOP (Waypoint.section), not as an index range here. Order is array position
+// in this file by design - so that an insert or a move leaves nothing to renumber - and a range would
+// be exactly the stale index that principle exists to avoid. A section is therefore "the maximal run
+// of consecutive stops sharing a name", and if a reorder splits one into two runs, each run is walked
+// and the repeat applies to each. That is a consequence worth knowing rather than a bug worth
+// preventing: the stops are still all walked, in the order you put them in.
+//
+// Only a section with a repeat above 1 needs a row here. No row means once through.
+Route_Section :: struct {
+  name:   string, // owned
+  repeat: int,
 }
 
 Waypoint_Set :: struct {
@@ -44,6 +75,142 @@ Waypoint_Set :: struct {
   map_id:    u32, // CWorld::m_dwWorldID the positions were recorded on
   map_known: bool, // false when landwidth_off is unpinned - then map_id means nothing and is not shown
   waypoints: [dynamic]Waypoint,
+  sections:  [dynamic]Route_Section,
+  // Walk it once through and stop, rather than round and round. A dungeon run is `once`.
+  //
+  // SPELLED AS THE EXCEPTION, not as `loop: bool`, and that is the whole reason it is safe. Looping is
+  // what every route did before this field existed and what the live editing set (a zero value on
+  // Session, never constructed anywhere) has to keep doing - so the default has to be the zero value.
+  // As `loop` it would have needed setting at every construction site, in waypoint_set_reset, and
+  // before parsing rather than after, and missing one of those turns every saved route into a
+  // one-shot. The UI still says "Loop the route" and binds to !once.
+  once:      bool,
+}
+
+// How many times the run walks <section> before moving on. Missing, blank or malformed all mean once.
+waypoint_section_repeat :: proc(set: Waypoint_Set, section: string) -> int {
+  if section == "" {
+    return 1
+  }
+  for s in set.sections {
+    if s.name == section {
+      return max(1, s.repeat)
+    }
+  }
+  return 1
+}
+
+// Set (or, with count <= 1, clear) a section's repeat. Returns false when no stop is in that section -
+// a repeat on a section that does not exist is a typo, not a setting.
+waypoint_section_set_repeat :: proc(set: ^Waypoint_Set, section: string, count: int) -> bool {
+  if section == "" {
+    return false
+  }
+  member := false
+  for point in set.waypoints {
+    if point.section == section {
+      member = true
+      break
+    }
+  }
+  if !member {
+    return false
+  }
+  for &s, i in set.sections {
+    if s.name == section {
+      if count <= 1 {
+        delete(s.name)
+        ordered_remove(&set.sections, i)
+      } else {
+        s.repeat = count
+      }
+      return true
+    }
+  }
+  if count > 1 {
+    append(&set.sections, Route_Section{name = strings.clone(section), repeat = count})
+  }
+  return true
+}
+
+// The first stop of the RUN that <index> sits in - the one a repeat rewinds to. A run is bounded by
+// the first neighbour with a different section name, which is what makes a split section two runs.
+waypoint_section_start :: proc(set: Waypoint_Set, index: int) -> int {
+  if !waypoint_index_ok(set, index) {
+    return index
+  }
+  section := set.waypoints[index].section
+  first := index
+  for first > 0 && set.waypoints[first - 1].section == section {
+    first -= 1
+  }
+  return first
+}
+
+// THE STOP A NAME REFERS TO: a stop called <name>, or the first stop of a SECTION called <name>.
+//
+// One lookup for both because that is how a route reads to the person writing a rule - "go back to
+// Water" means the Water pocket whether Water is the name they gave the first stop of it or the name
+// they gave the whole run of them. A stop name wins, being the more specific of the two; on the routes
+// that name both the same thing (NewWilds does - its `Water` stop is also the head of its `Water`
+// section) the two answers are the same index anyway.
+//
+// Pure, for the same reason waypoint_route_advance is: script_selftest drives it over a synthetic set.
+waypoint_find :: proc(set: Waypoint_Set, name: string) -> (index: int, ok: bool) {
+  if name == "" {
+    return 0, false
+  }
+  for point, i in set.waypoints {
+    if point.name == name {
+      return i, true
+    }
+  }
+  for point, i in set.waypoints {
+    if point.section == name {
+      // The head of the RUN, not of the first stop that happens to carry the name - a section split in
+      // two by a reorder is two runs, and this is walking into the first of them.
+      return waypoint_section_start(set, i), true
+    }
+  }
+  return 0, false
+}
+
+// WHERE THE PATROL CURSOR GOES NEXT, and the whole of the route's control flow.
+//
+// Pure arithmetic over the set - no session, no clock, no game - which is deliberate: this is the part
+// most likely to be subtly wrong, and being a pure proc is what lets script_selftest drive it directly
+// over a synthetic set instead of asking somebody to watch a character walk.
+//
+// <pass> is how many times the current section has already been walked. `done` means a non-looping
+// route has just run off the end; the caller latches it and fails the block from then on.
+waypoint_route_advance :: proc(set: Waypoint_Set, stop, pass: int) -> (next_stop, next_pass: int, done: bool) {
+  count := len(set.waypoints)
+  if count == 0 {
+    return 0, 0, true
+  }
+  here := clamp(stop, 0, count - 1)
+  next_stop = here + 1
+  next_pass = pass
+
+  // Leaving a section? Only then does a repeat mean anything - inside one, the cursor just walks on.
+  section := set.waypoints[here].section
+  leaving := section != "" && (next_stop >= count || set.waypoints[next_stop].section != section)
+  if leaving {
+    if pass + 1 < waypoint_section_repeat(set, section) {
+      return waypoint_section_start(set, here), pass + 1, false
+    }
+    next_pass = 0
+  }
+
+  if next_stop >= count {
+    if !set.once {
+      return 0, next_pass, false
+    }
+    // Park on the last stop rather than past it: `done` is what the caller acts on, and an index that
+    // is out of range would be a second thing to remember to guard.
+    return count - 1, next_pass, true
+  }
+  return next_stop, next_pass, false
 }
 
 // ===========================================================================
@@ -55,7 +222,14 @@ waypoint_set_clone :: proc(set: Waypoint_Set) -> (out: Waypoint_Set) {
   out.name = set.name == "" ? "" : strings.clone(set.name)
   out.waypoints = make([dynamic]Waypoint, 0, len(set.waypoints))
   for point in set.waypoints {
-    append(&out.waypoints, Waypoint{position = point.position, name = point.name == "" ? "" : strings.clone(point.name)})
+    copy_of := point
+    copy_of.name = point.name == "" ? "" : strings.clone(point.name)
+    copy_of.section = point.section == "" ? "" : strings.clone(point.section)
+    append(&out.waypoints, copy_of)
+  }
+  out.sections = make([dynamic]Route_Section, 0, len(set.sections))
+  for s in set.sections {
+    append(&out.sections, Route_Section{name = strings.clone(s.name), repeat = s.repeat})
   }
   return
 }
@@ -63,8 +237,13 @@ waypoint_set_clone :: proc(set: Waypoint_Set) -> (out: Waypoint_Set) {
 waypoint_set_free :: proc(set: ^Waypoint_Set) {
   for point in set.waypoints {
     delete(point.name)
+    delete(point.section)
   }
   delete(set.waypoints)
+  for s in set.sections {
+    delete(s.name)
+  }
+  delete(set.sections)
   delete(set.name)
   set^ = {}
 }
@@ -74,8 +253,32 @@ waypoint_set_free :: proc(set: ^Waypoint_Set) {
 waypoint_set_reset :: proc(set: ^Waypoint_Set) {
   for point in set.waypoints {
     delete(point.name)
+    delete(point.section)
   }
   clear(&set.waypoints)
+  for s in set.sections {
+    delete(s.name)
+  }
+  clear(&set.sections)
+  set.once = false
+}
+
+// Drop any section row whose name no longer belongs to a stop. Called after an edit that can orphan
+// one (a rename, a delete) so a repeat cannot linger invisibly and re-apply if the name comes back.
+waypoint_sections_prune :: proc(set: ^Waypoint_Set) {
+  for i := len(set.sections) - 1; i >= 0; i -= 1 {
+    used := false
+    for point in set.waypoints {
+      if point.section == set.sections[i].name {
+        used = true
+        break
+      }
+    }
+    if !used {
+      delete(set.sections[i].name)
+      ordered_remove(&set.sections, i)
+    }
+  }
 }
 
 // Free the live set and both history stacks. Called from on_close alongside fence_destroy.
@@ -92,7 +295,7 @@ waypoint_destroy :: proc(session: ^Session) {
 // Undo / redo
 //
 // Whole-set snapshots rather than a log of reversible edits, copying the chart editor (ed_snapshot in
-// gui_nodes.odin). The fence's undo is a bare pop of the last shape, which is enough when the only
+// gui_editor.odin). The fence's undo is a bare pop of the last shape, which is enough when the only
 // edit is an append; this editor renames and reorders in place, and there is no popping a rename.
 // ===========================================================================
 
@@ -237,7 +440,51 @@ waypoint_delete :: proc(session: ^Session, index: int, snapshot := true) -> bool
     waypoint_snapshot(session)
   }
   delete(set.waypoints[index].name)
+  delete(set.waypoints[index].section)
   ordered_remove(&set.waypoints, index) // the gap closes here; there is no index field to renumber
+  waypoint_sections_prune(set) // that may have been the last stop of a section
+  return true
+}
+
+// --- per-stop properties ------------------------------------------------------------------------
+//
+// One mutator each rather than one that takes a field name: they are three different types, and a
+// stringly-typed setter would move the type check from the compiler to a runtime error message.
+
+waypoint_set_move :: proc(session: ^Session, index: int, move: Waypoint_Move, snapshot := true) -> bool {
+  if !waypoint_index_ok(session.waypoint_set, index) {
+    return false
+  }
+  if snapshot {
+    waypoint_snapshot(session)
+  }
+  session.waypoint_set.waypoints[index].move = move
+  return true
+}
+
+waypoint_set_dwell :: proc(session: ^Session, index: int, seconds: f32, snapshot := true) -> bool {
+  if !waypoint_index_ok(session.waypoint_set, index) {
+    return false
+  }
+  if snapshot {
+    waypoint_snapshot(session)
+  }
+  session.waypoint_set.waypoints[index].dwell = max(0, seconds)
+  return true
+}
+
+waypoint_set_section :: proc(session: ^Session, index: int, section: string, snapshot := true) -> bool {
+  set := &session.waypoint_set
+  if !waypoint_index_ok(set^, index) {
+    return false
+  }
+  if snapshot {
+    waypoint_snapshot(session)
+  }
+  point := &set.waypoints[index]
+  delete(point.section)
+  point.section = section == "" ? "" : strings.clone(section)
+  waypoint_sections_prune(set) // it may have been the last stop of the section it just left
   return true
 }
 
@@ -290,10 +537,25 @@ waypoint_file_path :: proc(name: string, allocator := context.temp_allocator) ->
   return fmt.aprintf("%s/%s%s", waypoint_dir_path(allocator), name, WAYPOINT_EXT, allocator = allocator)
 }
 
+// A stop's PROPERTIES GO ON THEIR OWN LINES, indented under it, the way a .bhv writes a node's `do`
+// and `if`. They cannot share the point line: the name is the rest of that line, so anything after it
+// would be swallowed by a route stop called "Water jump dwell 4".
+//
+// Everything new is written only when it differs from the default, so a plain route's file is byte for
+// byte what it was before this existed - which is what makes "did the format change break anything"
+// answerable with a diff.
 waypoint_serialize :: proc(set: ^Waypoint_Set, b: ^strings.Builder) {
   fmt.sbprintln(b, "# memscan waypoints")
   if set.map_known {
     fmt.sbprintfln(b, "map %d", set.map_id)
+  }
+  if set.once {
+    fmt.sbprintln(b, "once") // absent means it loops; see the note on Waypoint_Set.once
+  }
+  for s in set.sections {
+    if s.repeat > 1 {
+      fmt.sbprintfln(b, "section %d %s", s.repeat, s.name) // count first: the name is the rest of the line
+    }
   }
   for point in set.waypoints {
     // The name is the REST OF THE LINE, so waypoint names may contain spaces - they become chart
@@ -303,6 +565,15 @@ waypoint_serialize :: proc(set: ^Waypoint_Set, b: ^strings.Builder) {
       fmt.sbprintfln(b, "point %v %v", point.position[0], point.position[1])
     } else {
       fmt.sbprintfln(b, "point %v %v %s", point.position[0], point.position[1], point.name)
+    }
+    if point.move == .Jump {
+      fmt.sbprintln(b, "  jump")
+    }
+    if point.dwell > 0 {
+      fmt.sbprintfln(b, "  dwell %v", point.dwell)
+    }
+    if point.section != "" {
+      fmt.sbprintfln(b, "  in %s", point.section)
     }
   }
 }
@@ -330,6 +601,11 @@ waypoint_rest_after :: proc(line: string, count: int) -> string {
 }
 
 // Replace the set's contents from a serialized set. Tolerant: skips malformed lines, like fences.
+//
+// `jump` / `dwell` / `in` apply to the LAST POINT APPENDED, which is what makes them indented lines
+// rather than keys of their own. A file written before they existed simply has none, and a file that
+// has them read by a build that does not know them skips them - the switch has always ignored what it
+// does not recognise, and that is the whole of the compatibility story in both directions.
 waypoint_deserialize :: proc(set: ^Waypoint_Set, content: string) {
   waypoint_set_reset(set)
   set.map_known = false
@@ -344,12 +620,33 @@ waypoint_deserialize :: proc(set: ^Waypoint_Set, content: string) {
     if len(fields) == 0 {
       continue
     }
+    // The stop the indented lines below belong to. nil until the first `point`, so a stray attribute
+    // at the top of a file lands nowhere instead of on waypoints[0].
+    last: ^Waypoint
+    if n := len(set.waypoints); n > 0 {
+      last = &set.waypoints[n - 1]
+    }
     switch fields[0] {
     case "map":
       if len(fields) >= 2 {
         if id, ok := strconv.parse_u64(fields[1]); ok {
           set.map_id = u32(id)
           set.map_known = true
+        }
+      }
+    case "once":
+      set.once = true
+    case "loop":
+      // Never written any more, but a file that carries it round-trips rather than silently flipping.
+      set.once = len(fields) >= 2 && (fields[1] == "0" || fields[1] == "off" || fields[1] == "false")
+    case "section":
+      // `section <repeat> <name...>` - the count first so the name can be the rest of the line, the
+      // same shape `point` uses for the same reason.
+      if len(fields) >= 3 {
+        if repeat, ok := strconv.parse_int(fields[1]); ok && repeat > 1 {
+          if name := waypoint_rest_after(line, 2); name != "" {
+            append(&set.sections, Route_Section{name = strings.clone(name), repeat = repeat})
+          }
         }
       }
     case "point":
@@ -363,8 +660,24 @@ waypoint_deserialize :: proc(set: ^Waypoint_Set, content: string) {
           },
         )
       }
+    case "jump":
+      if last != nil {
+        last.move = .Jump
+      }
+    case "dwell":
+      if last != nil && len(fields) >= 2 {
+        last.dwell = max(0, waypoint_f32(fields[1]))
+      }
+    case "in":
+      if section := waypoint_rest_after(line, 1); last != nil && section != "" {
+        delete(last.section)
+        last.section = strings.clone(section)
+      }
     }
   }
+  // A `section` row naming nothing that exists is a leftover from an edit made outside the editor.
+  // Dropping it here means nothing downstream has to wonder whether a repeat applies to anything.
+  waypoint_sections_prune(set)
 }
 
 waypoint_save :: proc(session: ^Session, name: string) -> bool {
@@ -430,6 +743,175 @@ waypoint_list_names :: proc(allocator := context.temp_allocator) -> []string {
 }
 
 // ===========================================================================
+// Self-test: the route cursor
+//
+// waypoint_route_advance is the one piece of this feature that is easy to get subtly wrong and
+// impossible to eyeball - a repeat that runs one time too few, or a `once` route that reports done on
+// every tick instead of once, both look like "the bot is being weird" from the outside. It is a pure
+// proc over a synthetic set precisely so it can be proved here, with no client and no walking.
+//
+// It WALKS the routes rather than checking one step: a cursor bug is almost always about the
+// transition between stops, so the test drives the same loop patrol does and records where it went.
+// ===========================================================================
+
+// Walk <set> for <steps> hops from stop 0 and return the stops visited, plus where `done` first fired
+// (-1 = never). One `pass` counter carried across the walk, exactly as Script_Run carries it.
+//
+// IT FREEZES ONCE DONE, and that is not the test being lenient - it is the caller's half of the
+// contract. `done` cannot be derived from (stop, pass): arriving at the last stop of a repeating
+// section for the first time and arriving there having finished look identical, so the LATCH has to
+// live on the run. act_patrol_start fails without advancing once run.route_done is set, and this
+// mirrors it. Walking past the end here instead would prove a behaviour nothing has.
+@(private = "file")
+waypoint_walk_for_test :: proc(set: Waypoint_Set, steps: int, allocator := context.temp_allocator) -> (visited: []int, done_at: int) {
+  out := make([dynamic]int, allocator)
+  stop, pass, done_step := 0, 0, -1
+  append(&out, stop)
+  for i in 0 ..< steps {
+    if done_step >= 0 {
+      append(&out, stop) // finished: the cursor does not move again
+      continue
+    }
+    next, next_pass, done := waypoint_route_advance(set, stop, pass)
+    if done {
+      done_step = i
+    }
+    stop, pass = next, next_pass
+    append(&out, stop)
+  }
+  return out[:], done_step
+}
+
+waypoint_route_selftest :: proc() {
+  fmt.println("  --- route cursor ---")
+  fails := 0
+
+  // A set built from section names alone: the positions do not matter to the cursor, so giving them
+  // real coordinates would only invite the reader to think they did.
+  build :: proc(sections: []string, once: bool, repeats: []Route_Section) -> Waypoint_Set {
+    set := Waypoint_Set {
+      once = once,
+    }
+    for s in sections {
+      append(&set.waypoints, Waypoint{position = {0, 0}, section = strings.clone(s)})
+    }
+    for r in repeats {
+      append(&set.sections, Route_Section{name = strings.clone(r.name), repeat = r.repeat})
+    }
+    return set
+  }
+  check :: proc(what: string, got, want: []int, fails: ^int) {
+    same := len(got) == len(want)
+    if same {
+      for v, i in got {
+        if v != want[i] {
+          same = false
+          break
+        }
+      }
+    }
+    if !same {
+      fmt.eprintfln("  FAIL: %s: went %v, wanted %v", what, got, want)
+      fails^ += 1
+    }
+  }
+
+  // 1. A plain route wraps, and never reports done.
+  {
+    set := build({"", "", ""}, false, {})
+    defer waypoint_set_free(&set)
+    visited, done_at := waypoint_walk_for_test(set, 5)
+    check("a looping route wraps", visited, {0, 1, 2, 0, 1, 2}, &fails)
+    if done_at >= 0 {
+      fmt.eprintfln("  FAIL: a looping route reported done at step %d", done_at)
+      fails += 1
+    }
+  }
+
+  // 2. `once` parks on the last stop and reports done EXACTLY once - the caller latches it, so a
+  //    second report would be harmless, but a FIRST one that never comes hangs the route forever.
+  {
+    set := build({"", "", ""}, true, {})
+    defer waypoint_set_free(&set)
+    visited, done_at := waypoint_walk_for_test(set, 4)
+    check("a once route parks on the last stop", visited, {0, 1, 2, 2, 2}, &fails)
+    if done_at != 2 {
+      fmt.eprintfln("  FAIL: a once route of 3 stops reported done at step %d, wanted 2", done_at)
+      fails += 1
+    }
+  }
+
+  // 3. A section with repeat 3 is walked three times, then left. Stops 1-2 are the section; the walk
+  //    is 0, [1,2] x3, 3, and then it wraps.
+  {
+    set := build({"", "W", "W", ""}, false, {{"W", 3}})
+    defer waypoint_set_free(&set)
+    visited, _ := waypoint_walk_for_test(set, 9)
+    check("a section repeats then carries on", visited, {0, 1, 2, 1, 2, 1, 2, 3, 0, 1}, &fails)
+  }
+
+  // 4. A section SPLIT into two runs by a reorder: each run repeats on its own. This is the documented
+  //    consequence of membership living on the stop rather than as an index range, and it is here so
+  //    that it stays a consequence somebody chose rather than a surprise.
+  {
+    set := build({"W", "", "W"}, false, {{"W", 2}})
+    defer waypoint_set_free(&set)
+    visited, _ := waypoint_walk_for_test(set, 6)
+    check("a split section repeats each run", visited, {0, 0, 1, 2, 2, 0, 0}, &fails)
+  }
+
+  // 5. A repeat on the LAST run of a `once` route still terminates. The dangerous combination: the
+  //    rewind and the end-of-route test are in the same proc, and getting their order wrong gives you
+  //    a dungeon run that never finishes.
+  {
+    set := build({"", "W", "W"}, true, {{"W", 2}})
+    defer waypoint_set_free(&set)
+    visited, done_at := waypoint_walk_for_test(set, 6)
+    check("a repeat at the end of a once route terminates", visited, {0, 1, 2, 1, 2, 2, 2}, &fails)
+    if done_at != 4 {
+      fmt.eprintfln("  FAIL: it reported done at step %d, wanted 4", done_at)
+      fails += 1
+    }
+  }
+
+  // 6. An empty route is done immediately rather than dividing by zero.
+  {
+    set := Waypoint_Set{}
+    defer waypoint_set_free(&set)
+    if _, _, done := waypoint_route_advance(set, 0, 0); !done {
+      fmt.eprintln("  FAIL: an empty route did not report done")
+      fails += 1
+    }
+  }
+
+  // 7. waypoint_find, which is what `route_goto` resolves its argument with. A stop name beats a
+  //    section name, a section resolves to the HEAD OF ITS FIRST RUN (not to the first stop carrying
+  //    the name, which for a split section is a different index), and an unknown name is refused
+  //    rather than quietly answering 0 - a rewind to the wrong end of the route is the failure this
+  //    would otherwise hand you silently.
+  {
+    set := build({"", "W", "W", "", "W"}, false, {})
+    defer waypoint_set_free(&set)
+    set.waypoints[3].name = strings.clone("Gate")
+    set.waypoints[4].name = strings.clone("W") // a stop NAMED the same as the section, deliberately
+    named :: proc(set: Waypoint_Set, name: string) -> int {
+      index, ok := waypoint_find(set, name)
+      return ok ? index : -1
+    }
+    check("a stop name resolves to that stop", {named(set, "Gate")}, {3}, &fails)
+    check("a stop name beats a section name", {named(set, "W")}, {4}, &fails)
+    check("an unknown name is refused", {named(set, "nowhere")}, {-1}, &fails)
+    delete(set.waypoints[4].name)
+    set.waypoints[4].name = ""
+    check("a section resolves to the head of its first run", {named(set, "W")}, {1}, &fails)
+  }
+
+  if fails == 0 {
+    fmt.println("  PASS: routes wrap or stop, sections repeat (split runs included), a repeat at the end still terminates, and a name resolves to one stop")
+  }
+}
+
+// ===========================================================================
 // Behaviour import: a set becomes a one-rule behaviour that PATROLS it.
 //
 // It used to become one walk_to node per waypoint, wired in a chain - and that chain was the single
@@ -445,10 +927,17 @@ waypoint_build_behaviour :: proc(set: Waypoint_Set, behaviour_name, route_name: 
     return {}, false
   }
   b := rules_builder_begin()
+  // A ONCE-THROUGH route needs the rule that ends the run, ABOVE the one that walks it. Without it the
+  // behaviour would walk to the last stop and then sit there failing to patrol forever, which is a
+  // worse answer than either looping or stopping - and importing a route should not hand you that.
+  if set.once {
+    rule_row(b, "The run is over", all(route_done()), fire_on_edge = true)
+    rule_step(b, do_stop())
+  }
   rule_row(b, "Walk the route", all(always()))
   rule_step(b, do_patrol())
   doc.name = strings.clone(behaviour_name)
-  doc.desc = fmt.aprintf("patrol '%s' (%d stops)", route_name, len(set.waypoints))
+  doc.desc = fmt.aprintf("patrol '%s' (%d stops%s)", route_name, len(set.waypoints), set.once ? ", once" : "")
   doc.route = strings.clone(route_name)
   doc.rules = rules_builder_end(b)
   return doc, true
@@ -460,15 +949,20 @@ waypoint_build_behaviour :: proc(set: Waypoint_Set, behaviour_name, route_name: 
 
 WAYPOINT_USAGE :: `waypoints subcommands:
   (no args) | status         the current set: name, count, map
-  show                       list the waypoints in order
+  show                       list the waypoints in order, with what each one does
   add [<x,z>] [name...]      append one; no coords = at your feet
   rename <n> <name...>       name waypoint <n>
   move <n> <to>              reorder; the others close up around it
   delete <n>                 remove waypoint <n> (no gaps left behind)
   clear                      remove them all
+  jump <n> [on|off]          get to <n> by JUMPING at it instead of walking (ledges)
+  dwell <n> <secs>           stand at <n> for a while before walking on (0 = don't)
+  section <n> [name...]      put <n> in a named section (no name takes it out)
+  repeat <count> <section>   walk that section <count> times before carrying on
+  loop [on|off]              walk it round and round (default), or once through and stop
   undo | redo
   save [name] | load <name> | list | erase <name>
-  import <set> [as <chart>]  generate a walk_to chart from a saved set`
+  import <set> [as <chart>]  generate a behaviour that patrols a saved set`
 
 waypoint_print_status :: proc(session: ^Session) {
   set := &session.waypoint_set
@@ -481,15 +975,33 @@ waypoint_print_status :: proc(session: ^Session) {
       where_at = fmt.tprintf(", map %d", set.map_id)
     }
   }
-  fmt.printfln("waypoints: %s, %d point(s)%s", name, len(set.waypoints), where_at)
+  fmt.printfln("waypoints: %s, %d point(s)%s, %s", name, len(set.waypoints), where_at, set.once ? "ONCE through" : "looping")
 }
 
+// One line per stop, and everything that is not the default said out loud. A route whose stops all
+// just walk prints exactly what it always did.
 waypoint_print_show :: proc(session: ^Session) {
   set := &session.waypoint_set
   waypoint_print_status(session)
   for point, i in set.waypoints {
-    named := point.name == "" ? "" : fmt.tprintf("  %s", point.name)
-    fmt.printfln("  [%d] (%.1f, %.1f)%s", i + 1, point.position[0], point.position[1], named)
+    b := strings.builder_make(context.temp_allocator)
+    fmt.sbprintf(&b, "  [%d] (%.1f, %.1f)", i + 1, point.position[0], point.position[1])
+    if point.name != "" {
+      fmt.sbprintf(&b, "  %s", point.name)
+    }
+    if point.move == .Jump {
+      fmt.sbprint(&b, "  jump")
+    }
+    if point.dwell > 0 {
+      fmt.sbprintf(&b, "  dwell %.1fs", point.dwell)
+    }
+    if point.section != "" {
+      fmt.sbprintf(&b, "  in '%s'", point.section)
+      if r := waypoint_section_repeat(set^, point.section); r > 1 {
+        fmt.sbprintf(&b, " x%d", r)
+      }
+    }
+    fmt.println(strings.to_string(b))
   }
   if len(set.waypoints) == 0 {
     fmt.println("  (no waypoints - place flags on the radar in W mode, or 'waypoints add')")
@@ -541,6 +1053,95 @@ cli_waypoints :: proc(session: ^Session, args: []string) {
     name := len(args) >= 3 ? strings.join(args[2:], " ", context.temp_allocator) : ""
     waypoint_rename(session, index, name)
     fmt.printfln("waypoints: [%d] is now '%s'.", index + 1, waypoint_label(session.waypoint_set, index))
+
+  case "jump":
+    if len(args) < 2 {
+      fmt.eprintln("usage: waypoints jump <n> [on|off]   (jump AT the stop instead of walking to it)")
+      return
+    }
+    index, ok := waypoint_parse_index(session, args[1], "jump")
+    if !ok {
+      return
+    }
+    // No argument TOGGLES. Every other per-stop setter takes a value, but this one is a flag and the
+    // radar's context menu is a checkbox - "make it the other thing" is what you actually want to type.
+    want := session.waypoint_set.waypoints[index].move != .Jump
+    if len(args) >= 3 {
+      want = args[2] != "off" && args[2] != "0" && args[2] != "false"
+    }
+    waypoint_set_move(session, index, want ? .Jump : .Walk)
+    fmt.printfln("waypoints: [%d] is now a %s stop.", index + 1, want ? "JUMP" : "walk")
+
+  case "dwell":
+    if len(args) < 3 {
+      fmt.eprintln("usage: waypoints dwell <n> <secs>   (0 = walk straight on)")
+      return
+    }
+    index, ok := waypoint_parse_index(session, args[1], "dwell")
+    if !ok {
+      return
+    }
+    secs, parsed := strconv.parse_f64(args[2])
+    if !parsed || secs < 0 {
+      fmt.eprintfln("waypoints dwell: '%s' is not a number of seconds.", args[2])
+      return
+    }
+    waypoint_set_dwell(session, index, f32(secs))
+    if secs > 0 {
+      fmt.printfln("waypoints: [%d] holds for %.1fs on arrival (rules keep being read while it does).", index + 1, secs)
+    } else {
+      fmt.printfln("waypoints: [%d] walks straight on.", index + 1)
+    }
+
+  case "section":
+    if len(args) < 2 {
+      fmt.eprintln("usage: waypoints section <n> [name...]   (no name takes it out of its section)")
+      return
+    }
+    index, ok := waypoint_parse_index(session, args[1], "section")
+    if !ok {
+      return
+    }
+    name := len(args) >= 3 ? strings.join(args[2:], " ", context.temp_allocator) : ""
+    waypoint_set_section(session, index, name)
+    if name == "" {
+      fmt.printfln("waypoints: [%d] is not in a section.", index + 1)
+    } else {
+      fmt.printfln("waypoints: [%d] is in '%s'.", index + 1, name)
+    }
+
+  case "repeat":
+    if len(args) < 3 {
+      fmt.eprintln("usage: waypoints repeat <count> <section...>   (count first - the name is the rest of the line)")
+      return
+    }
+    count, parsed := strconv.parse_int(args[1])
+    if !parsed || count < 1 {
+      fmt.eprintfln("waypoints repeat: '%s' is not a count of 1 or more.", args[1])
+      return
+    }
+    section := strings.join(args[2:], " ", context.temp_allocator)
+    waypoint_snapshot(session)
+    if !waypoint_section_set_repeat(&session.waypoint_set, section, count) {
+      fmt.eprintfln("waypoints repeat: no waypoint is in a section called '%s' ('waypoints show' lists them).", section)
+      return
+    }
+    if count > 1 {
+      fmt.printfln("waypoints: '%s' is walked %d times before the route carries on.", section, count)
+    } else {
+      fmt.printfln("waypoints: '%s' is walked once.", section)
+    }
+
+  case "loop":
+    // The FIELD is `once` (see the note on Waypoint_Set) but the command is `loop`, because looping is
+    // what a route does and "turn the looping off" is the thought somebody actually has.
+    want := session.waypoint_set.once // no argument toggles, as with `jump`
+    if len(args) >= 2 {
+      want = args[1] != "off" && args[1] != "0" && args[1] != "false"
+    }
+    waypoint_snapshot(session)
+    session.waypoint_set.once = !want
+    fmt.printfln("waypoints: the route %s.", want ? "loops" : "runs ONCE through and then stops")
 
   case "move":
     if len(args) < 3 {
@@ -750,6 +1351,12 @@ waypoint_cmd_import :: proc(session: ^Session, args: []string) {
   if !bhv_save(&doc) {
     return
   }
-  fmt.printfln("waypoints: '%s' (%d point(s)) -> behaviour '%s', one rule that patrols it.", set_name, len(set.waypoints), chart_name)
-  fmt.printfln("  'script show %s' to read it; add rules above that one for anything that should interrupt the walk.", chart_name)
+  fmt.printfln(
+    "waypoints: '%s' (%d point(s)) -> behaviour '%s', %d rule(s) that walk it.",
+    set_name,
+    len(set.waypoints),
+    chart_name,
+    len(doc.rules),
+  )
+  fmt.printfln("  'script show %s' to read it; add rules ABOVE the patrol one for anything that should interrupt the walk.", chart_name)
 }

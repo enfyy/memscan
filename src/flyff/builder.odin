@@ -94,6 +94,8 @@ no_pet      :: proc() -> Script_Event {return not(ev(.Pet_Active))}
 pet_out     :: proc() -> Script_Event {return ev(.Pet_Active)}
 bag_full    :: proc() -> Script_Event {return ev(.Inv_Full)}
 stuck       :: proc() -> Script_Event {return ev(.Stuck)}
+route_done  :: proc() -> Script_Event {return ev(.Route_Done)}
+lane_painted :: proc() -> Script_Event {return ev(.Lane_Painted)}
 
 killed :: proc(n: int) -> Script_Event {
   c := ev(.Kills)
@@ -150,9 +152,19 @@ nothing_within :: proc(radius: f32) -> Script_Event {
   return c
 }
 
-aggro_on_me :: proc(radius: f32 = 0) -> Script_Event {
+aggro_on_me :: proc(radius: f32 = 0, count := 0) -> Script_Event {
   c := ev(.Aggro)
   c.nums[0] = f64(radius)
+  c.nums[1] = f64(count)
+  return c
+}
+
+// NB the slot order, which reads backwards from aggro_on_me: the file spelling is `free_mobs <n>
+// <radius>`, so the count is nums[0] and the radius is nums[1].
+free_mobs :: proc(n: int, radius: f32 = 0) -> Script_Event {
+  c := ev(.Free_Mobs)
+  c.nums[0] = f64(n)
+  c.nums[1] = f64(radius)
   return c
 }
 
@@ -169,6 +181,28 @@ target_hp_under :: proc(pct: f64) -> Script_Event {
 }
 
 have_target :: proc() -> Script_Event {return ev(.Focus_Live)}
+
+// --- where the CLIENT is, rather than where the character is --------------------------------------
+
+// You are standing in the world with a drawable character. False at the login screen and for the whole
+// of a loading screen, so `not in_world()` is how a relog behaviour waits for the world to go away.
+in_world :: proc() -> Script_Event {return ev(.In_World)}
+
+// One of the client's own windows whose title CONTAINS <fragment> is on screen. Case-insensitive.
+window_open :: proc(fragment: string) -> Script_Event {
+  c := ev(.Window_Open)
+  c.strs[0] = fragment
+  return c
+}
+
+// You are standing on this map. False while the world pointer is null or half-built, so it doubles as
+// "the zone change has finished".
+on_map :: proc(id: int) -> Script_Event {
+  c := ev(.On_Map)
+  c.nums[0] = f64(id)
+  return c
+}
+
 have_pick :: proc() -> Script_Event {return ev(.Picked)}
 target_died :: proc() -> Script_Event {return ev(.Target_Died)}
 
@@ -193,6 +227,14 @@ chance :: proc(pct: f64) -> Script_Event {
 penya_at_least :: proc(n: i64) -> Script_Event {
   c := ev(.Penya_At)
   c.nums[0] = f64(n)
+  return c
+}
+
+// You are holding <name> down, read off the real keyboard. Pair it with fire_on_edge = true for "when
+// I press it"; leave it a while-rule for "for as long as I hold it". See ev_key_pressed.
+key_pressed :: proc(name: string) -> Script_Event {
+  c := ev(.Key_Pressed)
+  c.strs[0] = name
   return c
 }
 
@@ -258,6 +300,14 @@ do_wait :: proc(secs: f64) -> Script_Action {
   return a
 }
 
+// Replay a recorded NPC interaction (interaction.odin). <timeout> is per wait step; 0 uses the default.
+do_npc_run :: proc(name: string, timeout: f64 = 0) -> Script_Action {
+  a := Script_Action{kind = .Npc_Run}
+  a.strs[0] = strings.clone(name)
+  a.nums[0] = timeout
+  return a
+}
+
 do_wait_between :: proc(lo, hi: f64) -> Script_Action {
   a := Script_Action{kind = .Wait_Random}
   a.nums[0] = lo
@@ -282,8 +332,8 @@ do_add :: proc(name: string, delta: f64 = 1) -> Script_Action {
 }
 
 // THE VERB: scan, pick, walk in, fight, count - the whole kill chain, which used to be fourteen wired
-// blocks. <names> empty means anything attackable; <key> empty means "press nothing", which is what
-// `auto` wants because its damage comes from an armed interrupt.
+// blocks. <names> empty means anything attackable; <key> empty means "press nothing", for a behaviour
+// whose damage comes from somewhere else (an always-on behaviour, or you).
 do_kill :: proc(names := "", key := "", sidestep := false, in_range := false) -> Script_Action {
   a := Script_Action{kind = .Kill}
   a.strs[0] = strings.clone(names)
@@ -293,5 +343,46 @@ do_kill :: proc(names := "", key := "", sidestep := false, in_range := false) ->
   return a
 }
 
+// Stand still and press, for as long as anything is close enough to be caught. <target> keeps a monster
+// selected while pressing, for an area skill that will not fire with an empty target.
+do_aoe :: proc(key: string, radius: f32 = 0, target := false) -> Script_Action {
+  a := Script_Action{kind = .Aoe}
+  a.strs[0] = strings.clone(key)
+  a.nums[0] = f64(radius)
+  a.nums[1] = target ? 1 : 0
+  return a
+}
+
+// One cast at the monster with the most idle neighbours, to drag that group onto us. <single_key> is
+// used instead when the best candidate is standing entirely alone; empty means always use <key>.
+// `cast` is an Odin keyword, hence the two _time suffixes - the block's own argument names are still
+// `cast` and `recover`, which is what the .bhv file and the editor say.
+do_pull :: proc(
+  key: string,
+  single_key := "",
+  radius: f32 = 0,
+  cast_range: f32 = 0,
+  cast_time: f64 = 0,
+  recover_time: f64 = 0,
+) -> Script_Action {
+  a := Script_Action{kind = .Pull}
+  a.strs[0] = strings.clone(key)
+  a.strs[1] = strings.clone(single_key)
+  a.nums[0] = f64(radius)
+  a.nums[1] = f64(cast_range)
+  a.nums[2] = cast_time
+  a.nums[3] = recover_time
+  return a
+}
+
 do_sweep_lane :: proc() -> Script_Action {return Script_Action{kind = .Sweep_Lane}}
 do_patrol :: proc() -> Script_Action {return Script_Action{kind = .Patrol}}
+
+// Select the nearest mover called <names>, once. Empty means any MONSTER (the species gate applies);
+// naming one is also the only way to reach an NPC, which is what makes this the step before an
+// `npc_run` whose recording opens with a menu answer.
+do_target :: proc(names := "") -> Script_Action {
+  a := Script_Action{kind = .Target}
+  a.strs[0] = strings.clone(names)
+  return a
+}

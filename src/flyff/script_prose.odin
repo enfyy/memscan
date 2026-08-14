@@ -16,7 +16,7 @@ import "core:strings"
 // the two from drifting is that neither is derived from the other: both read the block catalog.
 //
 // It is also GUI-free on purpose (no imgui import). Colour and iconography for a Block_Cat live in
-// gui_nodes.odin, so the core keeps knowing nothing about how it is drawn.
+// gui_editor.odin, so the core keeps knowing nothing about how it is drawn.
 //
 // ALLOCATION. Everything returns either a literal or a temp-allocated string, valid until the end of
 // the frame. Only the draw phase calls this, and the radar frees temp per frame - do NOT call it from
@@ -213,7 +213,7 @@ param_value_text :: proc(spec: []Param_Spec, i: int, nums: [4]f64, strs: [2]stri
     prose_num(&b, nums[slot])
     strings.write_string(&b, ", ")
     prose_num(&b, nums[slot + 1])
-  case .Str, .Names, .Mob, .Key, .Var_Name, .Choice, .Chart_Name:
+  case .Str, .Names, .Mob, .Key, .Var_Name, .Choice, .Chart_Name, .Interaction_Name:
     if strs[slot] == "" {
       return "any"
     }
@@ -236,7 +236,7 @@ param_is_default :: proc(spec: []Param_Spec, i: int, nums: [4]f64, strs: [2]stri
     return nums[num_slot] == p.def
   case .Coord:
     return nums[num_slot] == 0 && nums[num_slot + 1] == 0 && strs[str_slot] == ""
-  case .Str, .Names, .Mob, .Key, .Var_Name, .Choice, .Chart_Name:
+  case .Str, .Names, .Mob, .Key, .Var_Name, .Choice, .Chart_Name, .Interaction_Name:
     return strs[str_slot] == ""
   }
   return false
@@ -348,6 +348,15 @@ block_blurb :: proc(s: Script_Step) -> string {
     if def := event_def(s.condition.kind); def != nil {
       return def.blurb
     }
+  }
+  return ""
+}
+
+// The same paragraph for a single EVENT. block_blurb answers it for a whole step, which is the common
+// case; a rule's WHEN is one event with no step around it, and that is the case this covers.
+event_blurb :: proc(ev: Script_Event) -> string {
+  if def := event_def(ev.kind); def != nil {
+    return def.blurb
   }
   return ""
 }

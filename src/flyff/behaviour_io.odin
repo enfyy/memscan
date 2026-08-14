@@ -61,6 +61,11 @@ Behaviour_Doc :: struct {
   // is why it sits BESIDE the rules rather than being flattened into them - 123 of the old corpus's
   // 322 nodes were a route pretending to be a program.
   route: string, // owned
+  // The named `.fence` this behaviour runs inside, or "". Same idea as the route and for the same
+  // reason: the area you are allowed to work in is drawn on the map, not written in a list, and it
+  // belongs to the behaviour rather than to the session. Applied at rules_begin and PUT BACK when the
+  // run ends, so a behaviour can carry its own area without permanently redrawing whatever you had.
+  fence: string, // owned
   // One line of description. Every behaviour may have one - the browser had nowhere to read a blurb
   // from for a saved file, so every tile but the built-in ones was a bare name.
   desc:  string, // owned
@@ -115,6 +120,7 @@ behaviour_doc_clone :: proc(doc: Behaviour_Doc) -> (out: Behaviour_Doc) {
   out.name = clone_if(doc.name)
   out.desc = clone_if(doc.desc)
   out.route = clone_if(doc.route)
+  out.fence = clone_if(doc.fence)
   out.rules = make([dynamic]Rule, 0, len(doc.rules))
   for r in doc.rules {
     append(&out.rules, rule_clone(r))
@@ -125,6 +131,7 @@ behaviour_doc_clone :: proc(doc: Behaviour_Doc) -> (out: Behaviour_Doc) {
 behaviour_doc_free :: proc(doc: ^Behaviour_Doc) {
   rules_free(&doc.rules)
   delete(doc.route)
+  delete(doc.fence)
   delete(doc.name)
   delete(doc.desc)
   doc^ = {}
@@ -201,6 +208,9 @@ bhv_serialize :: proc(doc: ^Behaviour_Doc, b: ^strings.Builder) {
   fmt.sbprintln(b, "version 2")
   if doc.route != "" {
     fmt.sbprintfln(b, "route %s", doc.route)
+  }
+  if doc.fence != "" {
+    fmt.sbprintfln(b, "fence %s", doc.fence)
   }
   for rule in doc.rules {
     bhv_write_rule(b, rule)
@@ -327,7 +337,7 @@ bhv_parse_params :: proc(spec: []Param_Spec, toks: []string, nums: ^[4]f64, strs
         ni += 2
         strs[si] = strings.clone("")
         si += 1
-      case .Str, .Names, .Mob, .Key, .Var_Name, .Choice, .Chart_Name:
+      case .Str, .Names, .Mob, .Key, .Var_Name, .Choice, .Chart_Name, .Interaction_Name:
         strs[si] = strings.clone("")
         si += 1
       }
@@ -367,7 +377,7 @@ bhv_parse_params :: proc(spec: []Param_Spec, toks: []string, nums: ^[4]f64, strs
       ni += 2
       strs[si] = strings.clone("")
       si += 1
-    case .Str, .Names, .Mob, .Key, .Var_Name, .Choice, .Chart_Name:
+    case .Str, .Names, .Mob, .Key, .Var_Name, .Choice, .Chart_Name, .Interaction_Name:
       strs[si] = strings.clone(t)
       si += 1
     }
@@ -506,6 +516,18 @@ bhv_deserialize :: proc(name: string, content: string, quiet := false) -> (doc: 
       }
       delete(doc.route)
       doc.route = strings.clone(toks[1])
+
+    case "fence":
+      if len(toks) < 2 {
+        report(&problems, lineno, "fence: expected the name of a saved fence to run inside", quiet)
+        continue
+      }
+      if !bhv_name_ok(toks[1]) {
+        report(&problems, lineno, fmt.tprintf("fence: '%s' is not a usable name - %s", toks[1], BHV_NAME_RULE), quiet)
+        continue
+      }
+      delete(doc.fence)
+      doc.fence = strings.clone(toks[1])
 
     // rule <id> [once|while] [match=any] [off]
     //   name  <rest of line>     the row's label
@@ -790,6 +812,7 @@ bhv_from_builtin :: proc(def: ^Behaviour_Def) -> (doc: Behaviour_Doc, ok: bool) 
   // a saved behaviour the same way instead of special-casing which of the two carries a sentence.
   doc.desc = clone_if(def.blurb)
   doc.route = clone_if(def.route)
+  doc.ignore_collision = def.ignore_collision
   doc.rules = rules_builder_end(b)
   return doc, true
 }

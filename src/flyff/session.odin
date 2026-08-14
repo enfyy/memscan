@@ -44,6 +44,18 @@ Session :: struct {
   // the live collision linkmaps and correlated with more crashes under sustained farming; 'meshreach on'.
   mesh_reach_on:    bool,
 
+  // THE FOUR FARM TOGGLES, authoritative here at runtime and mirrored into Flyff_Layout purely so they
+  // survive a restart (loaded back by on_attach). Each has a command: `preselect`, `reachgate`,
+  // `stuck`; density's lives on layout.density_on because the two gate VALUES beside it already do.
+  //
+  // They exist as toggles rather than as chart arguments because they are not properties of a
+  // behaviour - they are how hard the picker should try, on this map, today. The rule-list cutover
+  // deleted them along with the rest of the config layer, which silently pinned all four ON and is what
+  // made `auto` stop feeling like `auto`. See the FLYFF_* block in flyff.odin for what each one means.
+  preselect_on:     bool,
+  reach_gate_on:    bool,
+  auto_stuck_on:    bool,
+
   // Geo-fence target boundary (see fence.odin / cli_fence). A flat list of +/- shapes; when active the
   // picker gates candidate mobs on fence_contains (tc_cand_skip) so the player never targets outside the
   // area. Authored by the radar mouse editor or the 'fence' text commands; serialized to fences/*.fence.
@@ -56,7 +68,7 @@ Session :: struct {
   // commands; serialized to waypoints/*.waypoints, and importable into a chart as walk_to nodes.
   // Mutated only under exec_mutex (REPL/radar); nothing on the watcher side reads it at all.
   waypoint_set:     Waypoint_Set,
-  // Whole-set undo snapshots, like the chart editor's (gui_nodes.odin), NOT the fence's pop-the-last:
+  // Whole-set undo snapshots, like the chart editor's (gui_editor.odin), NOT the fence's pop-the-last:
   // this editor renames and reorders in place, and there is no popping a rename.
   waypoint_undo:    [dynamic]Waypoint_Set,
   waypoint_redo:    [dynamic]Waypoint_Set,
@@ -76,6 +88,24 @@ Session :: struct {
   // forced false whenever density is off.
   cluster_committed:  bool,
   cluster_origin_pos: [3]f32,
+
+  // WHICH RUNG WON, tallied per run. The picker has always chosen a TC_Stage and always thrown it away,
+  // so "it stopped staying on packs" was an unfalsifiable feel. `script` prints this; script_run_begin
+  // zeroes it. This is the old tdbg stage column, rebuilt against the rule model.
+  pick_stage_counts: [TC_Stage]int,
+
+  // THE FENCE A BEHAVIOUR BROUGHT WITH IT. A `.bhv` may name a saved `.fence`; applying it has to be
+  // reversible, or running a dungeon behaviour once would silently redraw the area you had fenced by
+  // hand and leave it that way. So the live fence is parked here for the duration and put back by
+  // script_teardown - the same scoping ignore_collision gets, for the same reason.
+  fence_saved:           Fence,
+  fence_from_behaviour:  bool,
+
+  // GROUND ZONES DROPPED BY `aoe_roam`, so the next one is placed where the last did not reach. On the
+  // session rather than on the step because the verb finishes after every drop (that is what lets a
+  // midboss interrupt it), and a step's scratch does not survive that. Cleared at rules_begin. The
+  // radar draws them, which is the only way to SEE whether the placement is working.
+  aoe_zones: [dynamic]Aoe_Zone,
 
   pause_key_prev:   bool, // F10 edge-detection state for the default auto-toggle binding (see module_tick)
 
@@ -107,20 +137,49 @@ Session :: struct {
   penya_seeded:  bool,
   penya_seq:     i64, // monotonic id of the latest penya-gain event
   penya_events:  [dynamic]Penya_Event,
+  penya_pending: [dynamic]Pending_Penya, // gains seen but not yet placed - see penya_pair_tick
 
   // Kill events (Phase 6 C2): appended at each confirmed kill (both kill sites) for the radar's laser
   // beam + zap. Seq-tagged + pruned like penya_events. Reset on attach, freed on close.
   kill_seq:      i64,
   kill_events:   [dynamic]Kill_Event,
-  last_kill_ns:  i64, // time.now()._nsec of the last confirmed kill (auto OR manual); penya_tick only counts a
+  last_kill_ns:  i64, // time.now()._nsec of the last confirmed kill (auto, manual, OR untargeted); penya_tick only counts a
   // penya gain as EARNED (session total + radar pop) if it lands within LB_PENYA_KILL_WINDOW_NS of this, so
   // wallet manipulation (Perin conversion, sales) bumps your gold but not your farming stats. Set in record_kill_event.
+
+  // Session farm statistics (see stats.odin): kill + kill-paired-penya totals, the rates measured
+  // from the FIRST kill, a rolling 30-minute timeline and a per-species tally. Fed from
+  // record_kill_event and penya_tick, so it counts hand kills as well as farmed ones - which is what
+  // separates it from lb_run above, a span you start and stop deliberately in order to submit it.
+  // Reset on attach, freed on close.
+  stats:         Farm_Stats,
 
   // Manual-kill watch (kill_watch_tick): while auto is OFF, watch the player's own selected target so a
   // hand-killed mob still fires the radar laser/zap (auto_tick only detects kills while auto is running).
   manual_kill_obj:      uintptr, // the focus currently being watched (0 = none)
   manual_kill_pos:      [3]f32, // its last-known position (the death spot)
   manual_kill_recorded: bool, // already fired the event for this obj's death (guard against re-firing per tick)
+
+  // Objects whose death record_kill_event has already taken, within KILL_DEDUP_NS. Four watchers can
+  // see the same corpse and two of them poll at tick rate, so without this the same kill counts twice.
+  // Reset on attach, freed on close.
+  kill_recorded: [dynamic]TC_Recent,
+
+  // Death watch (death_watch_tick, autofarm.odin): the roster of nearby monsters, sampled ~10x/s, whose
+  // alive -> dead transition is the ONLY way a kill you never targeted becomes visible - to the penya
+  // pop, the statistics, `kills_of` and the radar laser alike. death_watch_deaths is a small ring of
+  // recent verdicts kept purely for the `deathwatch` diagnostic. Reset on attach, freed on close.
+  death_watch:        [dynamic]Death_Watch_Entry,
+  death_watch_deaths: [dynamic]Death_Watch_Verdict,
+  death_watch_at:     i64, // last sweep (nsec); the throttle baseline
+
+  // findmurderer (recon.odin): the armed sampler that pins murderer_off + idplayer_off, turning the
+  // watch's aggro/damage guess into the client's own answer. It cannot run from a standing start - the
+  // evidence only exists on a corpse - so it arms here and the death watch feeds it. Freed on close.
+  murderer_scan_on: bool,
+  murderer_samples: int,
+  murderer_pairs:   [dynamic]Murderer_Pair,
+  murderer_pending: [dynamic]TC_Recent, // corpses queued by record_kill_event, sampled once settled
 
   // Timestamp (nsec) of the last CONFIRMED jump - set by cli_jump and lookalive_do_jump on success, so
   // the radar can play a dot-hop animation for every jump (manual + autonomous look-alive). 0 = none.
@@ -278,6 +337,36 @@ Session :: struct {
   // shim), allocated once and reused. Freed with the other remote pages on detach/close. 0 = none.
   actmsg_page: uintptr,
 
+  // Opt-in for driving the client's UI at all. OFF by default: the press only works by hooking one
+  // vtable slot on a live window, which is a modification to the running client. 'wndpress on'.
+  wnd_press_on:   bool,
+
+  // The main-thread trampoline (remote_wnd_trampoline_install). The page holds the control block, the
+  // stubs AND the copied vtable, and is deliberately NEVER freed - the client can be executing inside
+  // a stub at any moment, and it keeps a working client if memscan dies without uninstalling.
+  wnd_trampoline_page:   uintptr,
+  wnd_trampoline_window: uintptr, // the object whose vptr we swapped; 0 = not installed
+  wnd_trampoline_vtable: uintptr, // its original vtable, for the restore
+
+  // Class name per vtable, from the RTTI locator at vtable[-1] (wnd_class_name). Keyed by the ABSOLUTE
+  // vtable address, so it belongs to the process and is dropped on detach. A "" value is a real entry
+  // meaning "this vtable has no readable RTTI" - caching the failures is the point, because the reader
+  // runs for every window on every 30ms watch tick.
+  wnd_class_cache: map[uintptr]string,
+
+  // Recorded NPC interactions loaded for the current run (interaction.odin). A behaviour tick must not
+  // read a file, and npc_run's poll needs the steps every tick. Dropped by script_teardown, so an
+  // interaction re-recorded between runs is picked up rather than cached forever.
+  interaction_cache: map[string]Interaction,
+
+  // The titles of every window on screen, for the `window_open` condition (wnd_title_on_screen). A
+  // THROTTLED memo rather than a live read, and the throttle is the point: a condition is asked for
+  // every rule on every 20ms tick, and answering each ask with a wnd_tree walk would read the client's
+  // whole UI fifty times a second forever. Rebuilt at most every WND_TITLES_MEMO_MS and shared by every
+  // row that asks within that window. Strings are cloned - the tree's own are temp.
+  wnd_titles:    [dynamic]string,
+  wnd_titles_at: i64, // when they were last collected; 0 = never
+
   // Cached RWX page for g_DPlay method calls (remote_send_snapshot - moveto's server-sync flush). moveto
   // field-writes the destpos then injects SendSnapshot(TRUE) so other clients see a walk. 0 = none.
   dplay_page: uintptr,
@@ -325,6 +414,9 @@ session_init :: proc(session: ^Session) -> bool {
   // a real race that correlated with more client crashes during sustained farming. The zero-injection
   // decorative filter (collscan) delivers most of the benefit safely. Opt in per session with 'meshreach on'.
   session.mesh_reach_on = false
+  // Pressing a game window defaults OFF for a harder reason than meshreach's: it is not a race we can
+  // narrow, it is one we cannot win from another thread at all. See remote_wnd_press. 'wndpress on'.
+  session.wnd_press_on = false
   session.layout = flyff_layout_default()
   // flyff.cfg at STARTUP, not only on attach. The file holds two kinds of thing under one roof: memory
   // offsets, which genuinely belong to a process, and tool preferences (ui_scale, sfx, trail, the
@@ -333,6 +425,19 @@ session_init :: proc(session: ^Session) -> bool {
   // set, and any flyff_save_cfg reached while detached wrote those defaults straight over your file.
   // on_attach still re-reads it fresh over defaults per process; this is the floor under that.
   flyff_load_cfg(&session.layout, flyff_cfg_path()) // absent file = built-in defaults, and that is fine
+  // The farm toggles, seeded from whatever that just loaded. on_attach does this again per process, but
+  // it cannot be the only place: these are plain bools, so before an attach they would all read FALSE -
+  // and false is the DANGEROUS value for two of them. reach_gate_active would report the gate off, and
+  // a bare `preselect` / `stuck` would toggle from the wrong side and print the opposite of the truth.
+  // A default that only exists after an attach is not a default.
+  session.preselect_on = session.layout.preselect_on
+  session.reach_gate_on = session.layout.reach_gate_on
+  session.auto_stuck_on = session.layout.stuck_on
+  // Farm statistics, for the same reason as the three above: on_attach resets them per process, but a
+  // zeroed struct is not the empty state. bucket_last would read as absolute bucket 0 rather than
+  // "never written", and while that happens to produce an empty series for any real clock, "empty by
+  // luck of the epoch" is not a property to leave lying around. -1 is the value that means it.
+  stats_reset(&session.stats)
   // Write the default behaviours out if they are not there. A behaviour is a FILE - there is no
   // built-in kind any more - so `auto` has to exist on disk before `auto on` or F10 can open it. Only
   // fills gaps; an edited auto.bhv is never overwritten. See bhv_seed_defaults.

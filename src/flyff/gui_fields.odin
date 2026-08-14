@@ -21,7 +21,7 @@ import imgui "../../lib/odin-imgui"
 //     browse-style popups here (gui_ed_palette, gui_ed_find) dodge that by putting the search box
 //     INSIDE the popup - fine when you are looking something up, one click too many when you are
 //     filling in a field you are already typing in.
-//   - gui_nodes.odin:1805 documents the other half: a popup's id is seeded from the current window's
+//   - gui_editor.odin:1805 documents the other half: a popup's id is seeded from the current window's
 //     id stack, so OpenPopup and BeginPopup have to run in the same window. ed_params is called from
 //     two different ones (the inspector sidebar and the options form). Drawing rows inline has no id
 //     stack to get wrong.
@@ -81,6 +81,9 @@ suggest_corpus :: proc(
 		// because a field is only open while somebody is typing into it, and the alternative was a cache
 		// that had to be invalidated from every save path.
 		return suggest_filter(bhv_list_names(), query, exclude)
+	case .Interaction_Name:
+		// The same deal one directory over: every saved .npc, which is what `wnd interactions` lists.
+		return suggest_filter(interaction_list_names(), query, exclude)
 	case .Str, .Num, .Duration, .Percent, .Coord:
 		return nil
 	}

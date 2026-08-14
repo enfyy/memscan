@@ -61,6 +61,11 @@ Fence :: struct {
   active:   bool, // gate live? (adding a shape auto-activates; `fence off` disables without clearing)
   shapes:   [dynamic]Fence_Shape,
   poly_wip: [dynamic][2]f32, // in-progress polygon vertices from `fence poly point` (text authoring)
+  // Which SAVED fence this is, or "" for one drawn and not yet saved. Owned. Not serialized - the
+  // filename is the name, and writing it into the file as well is just somewhere for the two to
+  // disagree. It exists so the editor panel can say what you are editing and the save prompt can
+  // offer it back, which is the same job Waypoint_Set.name does for a route.
+  name:     string,
 }
 
 // ===========================================================================
@@ -219,6 +224,8 @@ fence_reset :: proc(f: ^Fence) {
   }
   clear(&f.shapes)
   clear(&f.poly_wip)
+  delete(f.name)
+  f.name = ""
   f.active = false
 }
 
@@ -229,6 +236,8 @@ fence_destroy :: proc(f: ^Fence) {
   }
   delete(f.shapes)
   delete(f.poly_wip)
+  delete(f.name)
+  f^ = {}
 }
 
 // Remove the last shape (freeing a polygon's verts). Returns false if there was nothing to undo.
@@ -277,6 +286,54 @@ fence_dir_path :: proc(allocator := context.temp_allocator) -> string {
 
 fence_file_path :: proc(name: string, allocator := context.temp_allocator) -> string {
   return fmt.aprintf("%s/%s.fence", fence_dir_path(allocator), name, allocator = allocator)
+}
+
+fence_exists :: proc(name: string) -> bool {
+  return os.exists(fence_file_path(name))
+}
+
+// Every saved fence, by name. The twin of waypoint_list_names, and it exists for the same caller: a
+// behaviour names its fence, so the editor has to be able to offer the list.
+fence_list_names :: proc(allocator := context.temp_allocator) -> []string {
+  out := make([dynamic]string, allocator)
+  infos, err := os.read_all_directory_by_path(fence_dir_path(context.temp_allocator), context.temp_allocator)
+  if err != nil {
+    return out[:]
+  }
+  for info in infos {
+    if strings.has_suffix(info.name, ".fence") {
+      append(&out, strings.clone(strings.trim_suffix(info.name, ".fence"), allocator))
+    }
+  }
+  return out[:]
+}
+
+// Read a saved fence into <f> without touching the session's. Returns false when there is no such file.
+fence_read :: proc(f: ^Fence, name: string) -> bool {
+  data, err := os.read_entire_file(fence_file_path(name), context.temp_allocator)
+  if err != nil {
+    return false
+  }
+  fence_deserialize(f, string(data)) // resets first, so the name has to be set AFTER
+  f.name = strings.clone(name)
+  return true
+}
+
+// A deep copy - the polygons own their vertex arrays, so a shallow one would alias them and the first
+// fence_reset would free the other's. Used to park the user's own fence while a behaviour's is applied.
+fence_clone :: proc(src: Fence) -> (dst: Fence) {
+  dst.active = src.active
+  dst.name = src.name == "" ? "" : strings.clone(src.name)
+  for s in src.shapes {
+    copy_shape := s
+    copy_shape.verts = nil
+    if len(s.verts) > 0 {
+      copy_shape.verts = make([dynamic][2]f32, 0, len(s.verts))
+      append(&copy_shape.verts, ..s.verts[:])
+    }
+    append(&dst.shapes, copy_shape)
+  }
+  return
 }
 
 fence_serialize :: proc(f: ^Fence, b: ^strings.Builder) {
@@ -670,6 +727,9 @@ fence_cmd_save :: proc(session: ^Session, name: string) {
     fmt.eprintfln("fence save: write failed (%v): %s", err, path)
     return
   }
+  // What you drew IS that fence now, so the panel and the save prompt say so from here on.
+  delete(session.fence.name)
+  session.fence.name = strings.clone(name)
   fmt.printfln("fence: saved %d shape(s) -> %s", len(session.fence.shapes), path)
 }
 
@@ -680,7 +740,8 @@ fence_cmd_load :: proc(session: ^Session, name: string) {
     fmt.eprintfln("fence load: cannot read %s (%v). 'fence list' to see saved fences.", path, err)
     return
   }
-  fence_deserialize(&session.fence, string(data))
+  fence_deserialize(&session.fence, string(data)) // resets first, so the name has to be set AFTER
+  session.fence.name = strings.clone(name)
   session.fence.active = true
   fmt.printfln("fence: loaded %d shape(s) from %s (ACTIVE).", len(session.fence.shapes), name)
 }

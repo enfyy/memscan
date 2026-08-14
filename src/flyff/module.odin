@@ -1,6 +1,8 @@
 package flyff
 
 import "core:fmt"
+import "core:time"
+
 import "../engine"
 
 // ===========================================================================
@@ -48,6 +50,16 @@ module_dispatch :: proc(es: ^engine.Session, cmd: string, args: []string) -> (ha
   switch cmd {
   case "auto":
     cli_auto(s, args)
+  // The farm toggles. See the block atop autofarm.odin for why these are settings rather than
+  // arguments on `kill`: they describe the map and the moment, not the behaviour.
+  case "density":
+    cli_density(s, args)
+  case "preselect":
+    cli_preselect(s, args)
+  case "reachgate":
+    cli_reachgate(s, args)
+  case "stuck":
+    cli_stuck(s, args)
   case "meshreach":
     cli_meshreach(s, args)
   case "sfx":
@@ -58,6 +70,8 @@ module_dispatch :: proc(es: ^engine.Session, cmd: string, args: []string) -> (ha
     cli_fxlaser(s, args)
   case "trail":
     cli_trail(s, args)
+  case "stats":
+    cli_stats(s, args)
   case "hillshade":
     cli_hillshade(s, args)
   case "nowalk":
@@ -88,6 +102,12 @@ module_dispatch :: proc(es: ^engine.Session, cmd: string, args: []string) -> (ha
     cli_inv(s, args)
   case "mobs":
     cli_mobs(s, args)
+  case "aggro":
+    cli_aggro(s, args)
+  case "deathwatch", "deaths":
+    cli_deathwatch(s, args)
+  case "findmurderer":
+    cli_findmurderer(s, args)
   case "mark":
     cli_mark(s, args)
   case "ring":
@@ -120,6 +140,14 @@ module_dispatch :: proc(es: ^engine.Session, cmd: string, args: []string) -> (ha
     cli_findobjline(s, args)
   case "findcam":
     cli_findcam(s, args)
+  case "findwnd":
+    cli_findwnd(s, args)
+  case "wnd":
+    cli_wnd(s, args)
+  case "wndpress":
+    cli_wndpress(s, args)
+  case "wndprobe":
+    cli_wndprobe(s, args)
   case "radar":
     cli_radar(s, args)
   case "fence":
@@ -142,7 +170,12 @@ module_dispatch :: proc(es: ^engine.Session, cmd: string, args: []string) -> (ha
     cli_leaderboard(s, args)
   case "script", "sc":
     cli_script(s, args)
-  case "interrupt", "irq":
+  // `alwayson` is the name the UI uses for this everywhere - the editor's toggle, the browser's filter,
+  // the dock's prefix. The old spelling stays because it is what every note and every muscle memory
+  // says, but a tooltip that names a command you cannot type is how the last round of drift started.
+  case "route":
+    cli_route(s, args)
+  case "alwayson", "interrupt", "irq":
     cli_interrupt(s, args)
   case "key":
     cli_key(s, args)
@@ -182,6 +215,12 @@ module_tick :: proc(es: ^engine.Session) {
   active_flag_scan_tick(s) // findactive's self-sampling narrowing pass (inert unless armed)
   active_flag_tick(s)
   behaviour_tick(s)
+  // AFTER the behaviour tick, so a pause taken this tick stops the clock on the same tick it happened.
+  stats_tick(s, time.now()._nsec) // the farm clock only runs while the machine is farming (stats.odin)
+  // BEFORE penya_tick: the watch is what opens the penya "earned" window for a kill nothing targeted,
+  // and the gold lands in the same instant the mob dies (__AUTO_GOLD_PICKUP), so a sweep that ran after
+  // it would classify the very gain it is meant to explain as a wallet event.
+  death_watch_tick(s, time.now()._nsec) // untargeted (AOE) kills - the only path that sees them
   penya_tick(s) // accrue penya total + record gains for the radar (works with the radar closed)
   range_ring_tick(s) // attack-range circle overlay (ring / draw_range) - non-blocking
 }
@@ -192,6 +231,8 @@ on_attach :: proc(es: ^engine.Session) {
   // Fresh flyff caches for the new process (the generic scan reset already ran).
   delete(s.tc_recent)
   s.tc_recent = nil
+  delete(s.aoe_zones) // ground zones belong to one process's world
+  s.aoe_zones = nil
   s.collider_cache_valid = false
   s.collider_job.gen += 1 // orphan any in-flight collider rebuild from the previous process
   collider_memory_reset(s) // remembered obstacles belong to one process's world, never carry them over
@@ -217,7 +258,7 @@ on_attach :: proc(es: ^engine.Session) {
   // it is a function of layout.interrupts.
   armed_watcher_reload(s)
   if s.armed_watcher_count > 0 {
-    fmt.printfln("interrupt: %d armed - 'interrupt list'.", s.armed_watcher_count)
+    fmt.printfln("alwayson: %d armed - 'alwayson list'.", s.armed_watcher_count)
     engine.ensure_hotkey_thread(&s.eng) // they are evaluated on the watcher tick
   }
 
@@ -225,6 +266,9 @@ on_attach :: proc(es: ^engine.Session) {
   // so it persists through flyff.cfg. The CLI toggle writes both sides + saves. sfx/fxlaser live on the
   // layout only.
   s.bgkeys_on = s.layout.bgkeys_on
+  s.preselect_on = s.layout.preselect_on
+  s.reach_gate_on = s.layout.reach_gate_on
+  s.auto_stuck_on = s.layout.stuck_on
 
   // srvsync defaults ON now that the anti-DC path is proven - it's always needed. It stays inert
   // (notify_server_target no-ops) until sendsettarget_rva/objid_off are set on a 32-bit client, so
@@ -237,11 +281,24 @@ on_attach :: proc(es: ^engine.Session) {
   s.penya_seeded = false
   s.penya_seq = 0
   clear(&s.penya_events)
+  clear(&s.penya_pending)
   s.kill_seq = 0
   clear(&s.kill_events)
   s.last_kill_ns = 0
   s.manual_kill_obj = 0
   s.manual_kill_recorded = false
+  clear(&s.kill_recorded)
+  death_watch_reset(s) // object pointers belong to the process they were read from
+
+  // The flyff module has ALWAYS-ON per-tick work now (the death watch, and penya_tick, whose comment has
+  // claimed since Phase 6 that the total accrues "whether or not the radar is open"). Both ride
+  // module_tick, and the watcher that calls it starts LAZILY - so with no radar and no armed watcher
+  // nothing ticked at all, and the claim was quietly false. Attaching is the point those become true.
+  engine.ensure_hotkey_thread(&s.eng)
+
+  // Fresh farm statistics for the new process (see stats.odin). Same argument as the penya/kill
+  // juice above: a kill count and a rate belong to the process that produced them.
+  stats_reset(&s.stats)
 
   // Fresh behaviour-machine baselines for the new process (see behaviour.odin) - kill/penya sequence
   // counters and the HP anchor belong to the process that produced them.
@@ -271,6 +328,9 @@ on_detach :: proc(es: ^engine.Session) {
   remote_free_objline_page(s)
   remote_free_actmsg_page(s)
   remote_free_dplay_page(s)
+  remote_wnd_trampoline_uninstall(s) // give the hooked window its own vtable back (the page is kept)
+  wnd_class_cache_reset(s) // vtable addresses belong to the process that had them
+  wnd_titles_reset(s) // what was on screen belonged to that client's UI
   s.collider_cache_valid = false // stale across processes
   s.collider_job.gen += 1 // discard a collider rebuild still running against the detached process
   collider_memory_reset(s) // the remembered map goes with the process it was scanned from
@@ -283,6 +343,10 @@ on_detach :: proc(es: ^engine.Session) {
   // live window, so the client actually sees the WM_KEYUP.
   keys_release_all(s)
   behaviour_reset(s) // drop the sense baselines with the process they were measured against
+  // Bank the farm clock: module_tick is what closes a span, and it stops running the moment the
+  // process goes away - so a span left open would keep growing against the wall clock with nothing
+  // farming and nothing left to notice (stats.odin). on_attach re-zeroes it all anyway.
+  stats_clock_close(&s.stats, time.now()._nsec)
 }
 
 // Session-end teardown: free the remote pages (if still attached) + all flyff lifetime-owned data.
@@ -294,12 +358,20 @@ on_close :: proc(es: ^engine.Session) {
     remote_free_objline_page(s)
     remote_free_actmsg_page(s)
     remote_free_dplay_page(s)
+    remote_wnd_trampoline_uninstall(s) // give the hooked window its own vtable back (the page is kept)
   }
+  wnd_class_cache_reset(s) // its values are heap-owned whether or not we are still attached
+  delete(s.wnd_class_cache)
+  wnd_titles_reset(s) // cloned strings, owned the same way
+  delete(s.wnd_titles)
+  interaction_cache_reset(s) // script_teardown normally does this; catches an exit mid-run
+  delete(s.interaction_cache)
   script_run_free(&s.script) // owned steps + watchers
   armed_watcher_free_all(s) // global interrupts: each holds an owned trigger + name
   behaviour_scratch_free(s)
   delete(s.active_cands) // findactive's narrowing set
   fence_destroy(&s.fence)
+  fence_destroy(&s.fence_saved) // non-empty only if we exit while a behaviour's own fence is applied
   waypoint_destroy(s) // the live route + both history stacks
   delete(s.sweep_path)
   auto_free_names(s)
@@ -309,11 +381,19 @@ on_close :: proc(es: ^engine.Session) {
   delete(s.last_auto_names)
   tc_scan_invalidate(s) // free an unconsumed background batch; an in-flight worker self-discards
   lb_run_free(s) // free the leaderboard run's monster-name map + keys
+  stats_free_names(&s.stats) // the session statistics' species tally owns its keys the same way
   delete(s.lb_board)
   delete(s.penya_events)
+  delete(s.penya_pending)
   delete(s.kill_events)
+  delete(s.kill_recorded)
+  delete(s.death_watch)
+  delete(s.death_watch_deaths)
+  delete(s.murderer_pairs)
+  delete(s.murderer_pending)
   delete(s.tc_recent)
   delete(s.auto_blocked)
+  delete(s.aoe_zones)
   delete(s.world_cal)
   delete(s.collider_cache)
   delete(s.collider_memory)
@@ -330,54 +410,62 @@ typical use: attach Neuz -> auto -> hold your attack key.   after a patch: 'setu
 check the setup anytime with 'status'.
 
 farming (day to day)
-  target_closest <name>... (tc)  select nearest mover named <name>; repeat to advance.
-                             several names ok: tc 'Aibatt', 'Captain Aibatt'
-  target_at <addr>    (tat)  select the EXACT object at <addr> (a live CObj*, e.g. an address from
-                             'mobs'). the primitive behind the radar's click-to-target
-  auto [name]...             hands-free farm: starts ARMED (paused) - kill the first mob to begin, then it
-                             re-targets on each kill. no name = ANY monster; names comma-separated. 'auto off' stops
-  pause                      toggle pause (auto stays on, stops advancing). killing the targeted mob
-                             resumes. F10 = full auto stop/start toggle (re-arms the last target spec)
-  timer <minutes>            auto-disable 'auto' after N minutes (e.g. 'timer 60'); 'timer off' cancels
-  kills <n>                  auto-disable 'auto' after N confirmed kills (e.g. 'kills 100'); 'kills off' cancels
-  priority                   show the target PRIORITY LADDER - the ordered rungs auto picks by. the first
-                             rung that finds an eligible mob wins; each optional rung toggles independently
-  priority aggro on|off      rung 1: a mob that is coming for YOU outranks everything, at any distance
-  priority melee on|off|<r>  rung 2: a mob within <r> units of you outranks pack-stickiness (default 3)
-  priority pocket on|off     rung 3: inside attack_range, prefer the mob nearest your last kill (pack sticky)
-  preset [name]              apply a whole playstyle at once (tower|tanky|ranged|quest|boss); bare 'preset'
-                             lists them and marks the one your current settings match
-  aggro [radius]             diagnostic: which nearby mobs are targeting YOU (their m_idDest vs your objid).
-                             read-only - use it to confirm rung 1 sees what you expect
-  stuck [on|off]             toggle reactive obstacle skip-detection (on by default; 'stuck off' for ranged/standing)
-  combatwatch [on|off|<s>]   never drop a target whose HP is falling - fixes high-HP mobs being skipped mid-fight
-                             by the stuck/reach fallbacks (on by default; <s> = seconds since the last hit that
-                             still count as fighting, default 4 - raise it above your slowest attack/cast interval)
-  density [on|off]           cluster steering: OFF (default) = target the plain nearest mob (v0.4.0 behaviour).
-                             ON commits to a mob pack until it's wiped; a farther pack steals the pick only past the gates below
+  auto [name]...             hands-free farm: kill whatever is around, re-targeting on each kill. no name
+                             = ANY monster; names comma-separated. 'auto off' stops, F10 toggles it.
+                             it RUNS the 'auto' behaviour, so 'script show auto' is the whole of what it does
+  the four toggles below are about the MAP AND THE MOMENT, not about a behaviour - which is why they are
+  settings and not arguments on 'kill'. all four persist to flyff.cfg.
+  density [on|off]           cluster steering: OFF (default) = take the plain nearest eligible mob. ON lets
+                             auto WALK AWAY from a perfectly good mob to reach a denser pack, past both gates
+                             below. it is the one rung that will cross the field, so it is opt-in
   density mingain <n>        gate 1: extra pack members a farther pack needs to steal the pick (default 3)
   density detour <n>         gate 2: max extra walk distance (world units) for that detour (default 20)
   density hue [on|off]       radar display only: tint monster dots by local pack size (lone red -> dense green)
-  preselect [on|off]         precompute the next target while fighting so auto advances instantly on kill (on by default)
-  lookalive [on|off]         human-like farming (opt-in): hesitation + jumps + intermediate steps + max-range approach (walk behaviors need findmove)
-  lookalive hesitate|jump|step|maxrange on|off   enable/disable one sub-behavior independently
-  lookalive hold <min> <max> hesitation window (s, delayed lock-on); lookalive jump <min> <max> jump interval (s); lookalive chance <0-100> jump-fire odds
-  lookalive step chance <0-100> odds an advance detours via one offset step; step spread <units> waypoint sideways range; maxrange <units> shrinking-hop distance
-  lookalive show             print the current enables + tuning
-  reachgate [on|off]         proactively skip mobs behind walls/trees/buildings when auto-picks a target
-  hunt [on|off]              hunt mode: commit to one target (giant/quest), never drop it for being far/unreachable; side-step around blocks (needs findmove)
-  sfx [on|off]               radar sound effects (penya chime + kill zap); persisted to flyff.cfg
+  preselect [on|off]         enumerate the next batch of candidates DURING the fight, so the pick after a
+                             kill is instant instead of waiting on a full scan (on by default; ~free)
+  reachgate [on|off]         proactively skip mobs behind walls/trees/buildings when picking (on by default).
+                             a behaviour can also declare 'ignore_collision' for a map where it is wrong
+  stuck [on|off]             give up on a mob you have stopped closing on (on by default; off for ranged play,
+                             where standing still for a whole fight is normal)
+  set attack_rate_ms <n>     how fast 'kill' re-presses its attack key, press-to-press (default 100, ~10/sec).
+                             pressing attack is also what makes the CLIENT walk to the target, so this is
+                             the walk-in speed as well as the swing cadence
+  pause / timer / kills / hunt / lookalive are behaviours now, not commands: a time limit is a rule
+  ('WHEN 20 minutes DO stop'), hunt is 'kill' with "never give up", and pause is 'script pause'.
+  sfx [on|off]               radar sound effects (money.wav on penya + zap on kill); persisted to
+                             flyff.cfg. 'set sfx_volume <0..1>' sets the penya sound's level (0.8 by
+                             default) - it is a 1.2s sample and farming plays it about once a second,
+                             so a whole frame's pops are ONE voice, a busy pull ducks each new voice
+                             quieter than the last rather than clipping, and the pitch varies per play
   alert <sev> <text> [secs]  raise a visual alert over the radar: coloured border + banner. sev is
                              info/warn/danger; a trailing number is the duration (0 = until cleared).
                              'alert clear' takes it down, 'alert' alone reports what is up.
                              Border strength is 'set alert_scale' (0 = banner only).
   fxlaser [on|off]           radar kill laser-beam effect; persisted to flyff.cfg
+  stats                      FARM STATISTICS for this session: kills, penya earned, both rates and the
+                             per-species tally. Counts HAND kills as well as farmed ones. The clock only
+                             runs while you are FARMING - it starts at the first kill, not at attach, and
+                             it stops while the behaviour is paused - so neither setup nor a break drags
+                             the /min figures down. 'stats on|off' is the bottom-left widget (persisted);
+                             'stats reset' re-zeros. In the radar, the widget opens the full page with
+                             its 30-minute timeline - TAB, the chart button, or a click on the widget.
   set ui_scale <n>           UI scale (0.6..3.0, default 1). The font atlas is baked when the window
                              opens, so re-open the radar for it to take effect.
   meshreach [on|off]         confirm OBB-blocked mobs with the client's IntersectObjLine (opt-in; injects, crash-prone)
                              inert until 'findobjline' pins intersectobjline_rva (re-run it after a game patch)
   findobjline                re-pin intersectobjline_rva by signature so meshreach / objline / reachcmp work again
   mobs <name>                list nearby <name> movers by distance (hp, model, address)
+  aggro [radius]             how many monsters are coming for YOU (m_idDest == your objid) and how many are
+                             still idle - the two counts the 'aoefarm' behaviour switches phase on, and the
+                             way to tell whether 'aggro'/'free_mobs' in a rule are seeing what you see.
+                             Counts off the same batch the picker uses, and names what is not pullable
+  deathwatch                 the mobs being watched for an UNTARGETED death (the only way an AOE kill
+                             reaches the penya pop, kills/min, 'kills_of' and the radar laser), plus the
+                             recent deaths and, per death, whether it was counted as yours and WHY.
+                             Targeted kills never appear here - the kill verb owns those.
+  findmurderer               pin m_idMurderer + m_idPlayer so an untargeted kill's credit is EXACT rather
+                             than inferred from aggro. Arms a sampler; kill 2-3 mobs and it pins itself
+                             ('findmurderer off' disarms, 'findmurderer clear' unpins)
   radar [seconds]            open the WINDOW (live top-down map + the Dear ImGui control surface);
                              wheel=zoom, titlebar X closes it (ESC no longer does). raylib+imgui are
                              statically linked (no dll). seconds>0 auto-closes. Does NOT need an attached
@@ -397,6 +485,9 @@ farming (day to day)
                              top-centre. Unlock the camera and a recenter button appears bottom-right (C
                              also works); penya + bag gauges sit bottom-left. auto and the targeting
                              options are CLI-only for now.
+  route [on|off]             radar display only: the OPEN OR RUNNING behaviour's route at full strength,
+                             with every named stop labelled (key P). It is drawn faintly either way, in
+                             violet, so the amber flags stay the ones a click would move
   hillshade [on|off]         radar display only: colourless terrain shaded-relief backdrop (key H).
                              needs 'worldscan'; depth/light are 'set hillshade_z' / 'set hillshade_light'
   nowalk [on|off]            radar display only: paint the walk-blocking terrain cells the reach oracle
@@ -457,6 +548,61 @@ character control (no keypress simulation; run 'findmove' once to pin it)
   findmove                   pin the move/jump config (dest-field offsets + sendactmsg_rva via the
                              actmover vtable + actmover_off + jump_msg); re-run after a game patch. saves flyff.cfg
 
+the client's own UI (CWndBase tree) - reads and drives in-game windows, NPC menus included. every
+window derives from CWndBase, so a window CUSTOM TO THE SERVER enumerates like any other. 'setup'
+pins this; a spec below is a title substring, #id, a [0][2] tree path, or a 0xADDRESS.
+  findwnd                    pin the window root + the OnChildNotify/OnCommand vtable slots. re-run
+                             after a game patch. saves flyff.cfg
+  wnd tree [--all]           every open window: path, id, CLASS (CWndButton, CWndListBox - read off the
+                             RTTI locator), title, rect, style (--all shows the hidden ones too)
+  wnd find <text>            windows whose title contains <text>
+  wnd info <spec>            one window in full + whether its PARENT handles each notify channel (that
+                             is what decides if a click does anything) + a hexdump of the subclass
+                             state past the CWndBase prefix
+  wnd watch [secs]           poll the tree and print what changes: windows opening/closing, text
+                             changes, list rows selected, and which control you PUSHED. do an NPC
+                             interaction while it runs
+  wnd diff <spec> [secs]     watch ONE window's own bytes and print every dword that moves. this is how
+                             you find where a control nothing recognises keeps its selection
+  wndpress [on|off]          opt in to DRIVING the UI (the two commands below). OFF by default: the
+                             press works by hooking one vtable slot on a live window so the call runs on
+                             the client's own main thread. the image is never written to; the hook is
+                             one pointer in a heap object, restored on detach. reading is never gated
+  wndprobe [window] [ms]     measure which vtable slot the client dispatches per frame and pin it
+                             (wnd_frame_slot). run once per patch, in-game, before the first press.
+                             hooks every slot with a counter for a moment, then puts the vtable back
+  wnd click <spec>           press a control WITHOUT the mouse - fires the same two notify calls a real
+                             click makes on its parent. no cursor movement, no focus needed.
+                             --notify-only / --command-only isolate one channel
+  ... --in <window>          scope a spec to one window's subtree. control ids repeat between windows
+                             (326 is "From bags" in one and "Lock XP" in another), so an untitled
+                             control needs this: wnd click #1334 --in "Fast Weapon Dust"
+  wnd menu                   list the NPC context menu's entries (id + text) as it stands right now
+  wnd menu <id|title>        pick an NPC menu entry WITHOUT opening the menu - the entry point for a
+                             headless NPC interaction. target the NPC first (the handler needs a
+                             selection); the ids come from the server's character.txt so they are
+                             stable and scriptable, the titles are not. the id is checked against the
+                             menu's real entries because the client uses it as an ARRAY INDEX - a
+                             wrong one crashes the game. --force skips that check, --menu <spec>
+                             overrides which menu is used
+  wnd select <spec> <row>    drive a control that carries a SELECTION rather than a click (a list box,
+                             a combo). writes the row the parent will read back, THEN fires the
+                             WNM_SELCHANGE a real mouse-up fires - the notify alone would just
+                             re-deliver whatever was already selected. rows are 0-based. --at <off>
+                             writes a raw offset instead, for a control the search does not recognise
+
+recorded NPC interactions - capture a whole dialog once, replay it for ever. saved as
+<exe-dir>/interactions/<name>.npc, one file per interaction, the way waypoints and fences are.
+  wnd record <name> [secs]   watch, and turn what you do into steps: a control you PUSH becomes an
+                             action, a window opening or closing becomes a WAIT for it. so a replay
+                             re-syncs against the server instead of guessing at sleeps. --dry prints
+                             the file instead of writing it
+  wnd play <name>            replay it. --dry resolves every step and evaluates every wait without
+                             pressing anything, --timeout <secs> changes how long a wait gives up after
+  wnd interactions           every saved interaction
+  wnd show <name>            what one of them does, step by step
+  (a chart runs one as a single step: the 'npc_run' block)
+
 
 behaviour scripts (build your own farming behaviour out of blocks; 'auto' becomes one script among many)
   script blocks              THE CATALOG: every action + event, with [OK] / [--] and what a missing
@@ -464,14 +610,13 @@ behaviour scripts (build your own farming behaviour out of blocks; 'auto' become
   script list                every behaviour: the ones written in Odin (flyff/behaviours.odin) and the
                              ones saved as files. A SAVED one wins over an Odin one of the same name
   script show <name>         print the blocks it builds, without running it
-  script run <name> [once|loop]   validate every block, then run it
-  script                     status: which step, how long, which interrupts are armed
+  script run <name>          validate every block, then run it. a rule list always loops - "read the
+                             list every tick" has no end condition, so there is no once/loop to pick
+  script                     status: which rule has it, which step, how long, what is always on
   script pause | resume      freeze the whole machine / let it go again. PAUSED means nothing runs at
-                             all, not even interrupts, so you come back to exactly what you left
-  script reset               rewind to the start node without rebuilding: loop stack, kill tally,
-                             interrupt latches and clocks all reset, and the in-flight step is torn down
-  script step [off]          debug: freeze the run and execute ONE block at a time ('off' resumes).
-                             interrupts keep running while stepping, so you can still break out
+                             all, always-on behaviours included, so you come back to what you left
+  script reset               read the list from the top again: every rule re-armed, kill tally and
+                             clocks reset, and the in-flight step torn down
   script stop                end the run - whatever was in flight gets torn down (a walk halts)
   script export <b> [as <n>]  build an Odin behaviour and write it out as an editable file - this is how
                              a built-in becomes something you can open and change
@@ -480,10 +625,15 @@ behaviour scripts (build your own farming behaviour out of blocks; 'auto' become
                              without asking whether the path is clear. for maps whose floor props do not
                              really block (most dungeons) - it ignores REAL walls too, so it is per-chart
   script delete <name>       /  script rename <old> <new>
+  alwayson                   list what is ALWAYS ON: behaviours whose rules are read above whatever
+                             else is running, even when nothing is. (also spelled 'interrupt'/'irq')
+  alwayson on|off <name>     arm one / disarm it. persisted in flyff.cfg
+  alwayson test <name>       run its top rule right now, ignoring the WHEN
+  alwayson reload            re-read the files, after editing one outside the editor
   behaviours are DATA: <exe-dir>/behaviours/<name>.bhv, written by 'export'/'save' and by the editor.
   there is no text language to learn and no 'script load' - 'show' and 'run' take a saved name directly.
-  authoring is either plain Odin (builder.odin - Odin's own control flow runs at BUILD time and
-  disappears, so only real runtime decisions cost a node) or the visual editor.
+  a behaviour is one ordered list of rules - WHEN something holds, DO these steps - read from the top
+  every tick, first match wins, and a rule higher up interrupts one lower down.
 
 behaviour machine (the declared state machine that will replace the hardcoded 'auto' - see behaviour.odin)
   sense                      one-shot: what the machine can SEE right now (target, kills, penya, HP, bag).

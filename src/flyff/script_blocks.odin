@@ -59,12 +59,16 @@ Param_Kind :: enum {
   // registry, the way .Var_Name's is the chart's own variables: derived from what exists right now,
   // not from a table.
   Chart_Name,
+  // Names a RECORDED NPC INTERACTION (interaction.odin) - one of the .npc files under interactions/.
+  // Same shape as .Chart_Name and for the same reason: the corpus is the directory as it stands, so a
+  // freshly recorded interaction is offered without anything having to be told about it.
+  Interaction_Name,
 }
 
-// Is this kind stored in a string slot? Seven of the eleven are, and the count is what param_slot walks.
+// Is this kind stored in a string slot? Eight of the twelve are, and the count is what param_slot walks.
 param_kind_is_str :: proc(k: Param_Kind) -> bool {
   switch k {
-  case .Str, .Names, .Mob, .Key, .Var_Name, .Choice, .Chart_Name:
+  case .Str, .Names, .Mob, .Key, .Var_Name, .Choice, .Chart_Name, .Interaction_Name:
     return true
   case .Num, .Duration, .Percent, .Coord:
     return false
@@ -129,7 +133,7 @@ param_slots :: proc(spec: []Param_Spec, i: int) -> (num_slot: int, str_slot: int
     case .Coord:
       ni += 2
       si += 1
-    case .Str, .Names, .Mob, .Key, .Var_Name, .Choice, .Chart_Name:
+    case .Str, .Names, .Mob, .Key, .Var_Name, .Choice, .Chart_Name, .Interaction_Name:
       si += 1
     }
   }
@@ -275,6 +279,21 @@ Step_Scratch :: struct {
   progress_at: i64,
   flag:        bool,   // per-action spare (e.g. "start already issued")
   deadline:    i64,    // absolute end time (wait_random rolls its duration once, on entry)
+  // How long a patrol stop holds on arrival, read off the waypoint in start.
+  dwell_ns:    i64,
+  // A patrol leg's TRUE destination, as opposed to `wp` which is the point currently being walked to.
+  // The two differ while a stalled leg is stepping around an obstacle: the sidestep buys a different
+  // line, not a different destination, so arrival has to keep being measured against the stop itself.
+  leg_dest:    [3]f32,
+  // When this step's poll last ran. A suspended step keeps its scratch and is RESUMED rather than
+  // restarted (Rule_Frame.entered), so without this a leg that was cut into by a kill would come back
+  // to a progress watchdog that had been counting the whole fight as a stall.
+  polled_at:   i64,
+  // Consecutive HOP ARRIVALS at which the approach found the target unreachable. Its own counter and
+  // not `fails`, which the waypoint watchdog zeroes on every metre of progress - and walking a fresh
+  // hop is progress, so a debounce built on `fails` could never reach two and the probe would stay the
+  // one-shot it was. See the arrival probe in approach_poll.
+  reach_blocked: int,
   // The key press_key actually put down, resolved once in start. Re-resolving it in exit would re-read
   // the argument, and an argument can be `@dir` - so a variable that changed in between would release a
   // key that was never pressed and leave the real one down.
@@ -322,7 +341,10 @@ Script_Action_Kind :: enum {
   // saying "kill something", twice. See script_kill.odin.
   Kill,
   Aoe, // press one key while anything is in the circle
+  Aoe_Roam, // walk to a monster the last ground zone did not cover, drop one there, move on
+  Pull, // target the monster with the most loose neighbours and cast a splash at it, to drag the group onto us
   Patrol, // walk to the next stop of a route, then hand control back
+  Route_Goto, // send the route cursor back to a stop, so the next patrol walks there again
   Sweep_Lane,
   Walk_To,
   Walk_By,
@@ -336,6 +358,9 @@ Script_Action_Kind :: enum {
   Alert_Clear,
   Pause,
   Run_Cmd,
+  // Replay a recorded NPC interaction (interaction.odin) - the menu answer, the presses, the row
+  // selections and the waits between them, as one step.
+  Npc_Run,
   Press_Key,
   Key_Down,
   Key_Up,
@@ -353,6 +378,10 @@ Script_Event_Kind :: enum {
   Mob_In_Range,
   No_Mob_In_Range,
   Aggro,
+  // The complement of Aggro, and the one an AoE farm's collect phase is steered by: monsters that are
+  // NOT coming for you yet are the ones still worth pulling. Separate from `not aggro` because the
+  // question is "how many are LEFT", not "is the count zero" - and a count needs its own threshold.
+  Free_Mobs,
   Player_Near,
   Player_Named_Near,
   Hp_Below,
@@ -367,6 +396,9 @@ Script_Event_Kind :: enum {
   Target_Reachable,
   Chance,
   Stuck,
+  // YOUR keyboard, not the game's world. The one condition that is about the person at the desk: it
+  // reads the physical key state, so a rule can be armed and left sitting there until you ask for it.
+  Key_Pressed,
   // Reading the script's own scratch values. THREE kinds rather than one with a comparison argument:
   // a comparison would have to live in a numeric slot (both string slots are taken by the name and the
   // value), so the file would read `var_is dir 0 D` and the .bhv format would stop being legible. The
@@ -375,6 +407,23 @@ Script_Event_Kind :: enum {
   Var_Is,
   Var_Above,
   Var_Below,
+  // Where the ROUTE has got to. These are what make a rule location-aware, which is the one thing the
+  // graph could do that the first cut of the rule list could not: the old wilds chart scanned for Water
+  // Totems only at the Water pocket, because its scan chain hung off that waypoint.
+  At_Stop,
+  In_Section,
+  Route_Done,
+  // The lane you painted on the radar. Like Key_Pressed this one is about the person at the desk
+  // rather than about the world - it is how a right-drag reaches the rule list.
+  Lane_Painted,
+  // WHERE THE CLIENT ITSELF IS, rather than where the character is. Every other condition above
+  // assumes there IS a character; these two are what a behaviour that logs out and back in has to
+  // steer by, because for most of that minute there is no player object and no world at all.
+  In_World,
+  Window_Open,
+  // Which map you are standing on. The one honest answer to "has the zone finished changing", which
+  // at_position cannot give: it compares x/z only, so a dungeon can sit on top of a town coordinate.
+  On_Map,
 }
 
 // --- definitions ----------------------------------------------------------------------------
@@ -668,6 +717,21 @@ PARAMS_RUN_CMD := [?]Param_Spec {
   },
 }
 
+// Slots: strs[0]=name, nums[0]=timeout. The timeout is per WAIT rather than for the interaction as a
+// whole, because what it is really guarding is one server round trip, and an interaction with six waits
+// in it is not six times more suspicious than one with a single wait.
+@(rodata)
+PARAMS_NPC_RUN := [?]Param_Spec {
+  {
+    name = "name", kind = .Interaction_Name, title = "Interaction",
+    help = "Which recorded interaction to replay - one of the names 'wnd interactions' lists.",
+  },
+  {
+    name = "timeout", kind = .Duration, optional = true, def = 0, max_value = 60, title = "Wait timeout",
+    help = "How long each wait step gives the client before the step fails. 0 uses the built-in 5s.",
+  },
+}
+
 // Every argument is optional, so a bare `alert` written before these existed still parses and still
 // means something sensible. Slots: strs[0]=message, strs[1]=severity, nums[0]=seconds, nums[1]=beep -
 // the two storage classes count separately, see param_slots.
@@ -714,6 +778,16 @@ PARAMS_KEY_UP := [?]Param_Spec {
   {
     name = "key", kind = .Key, title = "Key",
     help = "The key to let go of. Releasing one that was never held does nothing.",
+  },
+}
+
+// The listening half, and the one key argument that means a key on YOUR keyboard rather than one the
+// tool sends to the game. Same corpus, opposite direction, so the help has to say which way it points.
+@(rodata)
+PARAMS_KEY_PRESSED := [?]Param_Spec {
+  {
+    name = "key", kind = .Key, title = "Key to watch",
+    help = "The key YOU press to trigger this, such as F8. Read straight off the keyboard, so it works whichever window is focused - which also means the game sees it too, so pick one the game does not use.",
   },
 }
 
@@ -830,6 +904,22 @@ PARAMS_AGGRO_RADIUS := [?]Param_Spec {
     name = "radius", kind = .Num, optional = true, def = 0, unit = "u", title = "Radius", max_value = 500,
     help = "Only count monsters coming for you from within this distance. 0 counts them at any distance.",
   },
+  {
+    name = "count", kind = .Num, optional = true, def = 0, title = "How many", max_value = 200,
+    help = "How many have to be coming for you before this holds. 0 and 1 both mean 'at least one', which is what this condition meant before the argument existed - so raising it is how an AoE farm asks 'is the pile big enough yet'.",
+  },
+}
+
+@(rodata)
+PARAMS_FREE_MOBS := [?]Param_Spec {
+  {
+    name = "n", kind = .Num, optional = true, def = 1, title = "How many", max_value = 200,
+    help = "How many monsters that are NOT attacking you have to be in range before this holds.",
+  },
+  {
+    name = "radius", kind = .Num, optional = true, def = 0, unit = "u", title = "Radius", max_value = 500,
+    help = "Only count monsters within this distance. 0 counts them at any distance the scan reaches.",
+  },
 }
 
 @(rodata)
@@ -885,6 +975,26 @@ PARAMS_TARGET_RANGE := [?]Param_Spec {
 }
 
 @(rodata)
+PARAMS_AT_STOP := [?]Param_Spec {
+  {
+    name = "stop", kind = .Str, title = "Stop",
+    help = "The name of a stop on this behaviour's route. Name one on the radar in W mode, or with 'waypoints rename'.",
+  },
+  {
+    name = "radius", kind = .Num, optional = true, def = 8, unit = "u", title = "Radius", max_value = 500,
+    help = "How close to that stop counts as being at it, in world units.",
+  },
+}
+
+@(rodata)
+PARAMS_SECTION := [?]Param_Spec {
+  {
+    name = "section", kind = .Str, title = "Section",
+    help = "The name of a section of this behaviour's route - a run of stops you grouped together with 'waypoints section'.",
+  },
+}
+
+@(rodata)
 PARAMS_COORD_RADIUS := [?]Param_Spec {
   {
     name = "x,z", kind = .Coord, title = "Spot",
@@ -893,6 +1003,26 @@ PARAMS_COORD_RADIUS := [?]Param_Spec {
   {
     name = "radius", kind = .Num, optional = true, def = 10, unit = "u", title = "Radius", max_value = 500,
     help = "How close to that point counts as arrived, in world units.",
+  },
+}
+
+// A window is named by a FRAGMENT of its title rather than by its id, which is the opposite of how the
+// .npc format addresses a control - and deliberately. An id is what you need once you are inside a
+// window and pressing the untitled button in it; a rule asking "is the login screen up" is asking about
+// the window a person would point at, and the only handle a person has on that is what it says on it.
+@(rodata)
+PARAMS_MAP_ID := [?]Param_Spec {
+  {
+    name = "map", kind = .Num, title = "Map id", max_value = 100000,
+    help = "CWorld's own map number - the same one a waypoint set records on its `map` line, and what `waypoints status` prints.",
+  },
+}
+
+@(rodata)
+PARAMS_WINDOW_TITLE := [?]Param_Spec {
+  {
+    name = "title", kind = .Str, title = "Window title",
+    help = "Part of the window's title, matched ignoring case - 'Fast login' finds it. 'wnd tree' lists what is open right now.",
   },
 }
 
@@ -986,13 +1116,31 @@ ACTIONS := [?]Action_Def {
   },
   {
     kind = .Aoe, name = "aoe", title = "Area attack", cat = .Combat, params = PARAMS_AOE[:], can_fail = true,
-    blurb = "press one key for as long as anything is close enough to be caught by it - no target, no walking",
+    blurb = "press one key for as long as anything is close enough to be caught by it - standing still, and optionally keeping one monster selected",
     avail = avail_press_key, start = act_aoe_start, poll = act_aoe_poll, exit = act_aoe_exit,
   },
   {
+    kind = .Aoe_Roam, name = "aoe_roam", title = "Roam and place zones", cat = .Combat, params = PARAMS_AOE_ROAM[:], can_fail = true,
+    blurb = "walk to a monster the last ground zone did not cover, drop one zone there and move on - for an AoE that leaves a patch burning behind you",
+    avail = avail_moveto, start = act_aoe_roam_start, poll = act_aoe_roam_poll, exit = act_aoe_roam_exit,
+  },
+  {
+    kind = .Pull, name = "pull", title = "Pull a group", cat = .Combat, params = PARAMS_PULL[:], can_fail = true,
+    blurb = "select the monster with the most NOT-yet-angry neighbours around it and cast one splash at it, to drag that whole group onto you. " +
+    "Fails when there is nothing left to pull, which is how a rule list knows the collecting is done",
+    avail = avail_moveto, start = act_pull_start, poll = act_pull_poll, exit = act_pull_exit,
+  },
+  {
     kind = .Patrol, name = "patrol", title = "Patrol a route", cat = .Move, params = PARAMS_PATROL[:], can_fail = true,
-    blurb = "walk to the next stop of a saved route, then hand control back - so anything more urgent gets its turn between stops",
+    blurb = "walk to the next stop of a saved route, then hand control back - so anything more urgent gets its turn between stops. " +
+    "A stop is owed until it is REACHED: a blocked leg jumps, then steps around, and the route stops rather than skipping on",
     avail = avail_moveto, start = act_patrol_start, poll = act_patrol_poll, exit = act_patrol_exit,
+  },
+  {
+    kind = .Route_Goto, name = "route_goto", title = "Send the route back", cat = .Move, params = PARAMS_ROUTE_GOTO[:], can_fail = true,
+    blurb = "move the route CURSOR to a stop, without walking anywhere - the next patrol sets off for it. " +
+    "How a rule says 'go round that pocket again until the thing I came for is dead'",
+    avail = avail_attached, start = act_route_goto_start,
   },
   {
     kind = .Sweep_Lane, name = "sweep_lane", title = "Drive the lane", cat = .Move, params = {}, can_fail = true,
@@ -1059,6 +1207,12 @@ ACTIONS := [?]Action_Def {
     kind = .Run_Cmd, name = "run", title = "Run a command", cat = .System, params = PARAMS_RUN_CMD[:],
     blurb = "run any REPL command line - the escape hatch that makes every existing feature scriptable",
     start = act_run_cmd_start,
+  },
+  {
+    kind = .Npc_Run, name = "npc_run", title = "Talk to an NPC", cat = .System, params = PARAMS_NPC_RUN[:],
+    can_fail = true,
+    blurb = "replay a recorded NPC interaction - the menu entry, the buttons, the list rows and the waits between them (record one with 'wnd record')",
+    avail = avail_npc_run, start = act_npc_run_start, poll = act_npc_run_poll, exit = act_npc_run_exit,
   },
 
   {
@@ -1130,8 +1284,13 @@ EVENTS := [?]Event_Def {
   },
   {
     kind = .Aggro, name = "aggro", title = "Something wants me", cat = .Sense, params = PARAMS_AGGRO_RADIUS[:],
-    blurb = "something is coming for YOU (its m_idDest is your objid)",
+    blurb = "<count> or more monsters are coming for YOU (their m_idDest is your objid). No count means at least one",
     avail = avail_aggro, fired = ev_aggro,
+  },
+  {
+    kind = .Free_Mobs, name = "free_mobs", title = "Monsters not on me", cat = .Sense, params = PARAMS_FREE_MOBS[:],
+    blurb = "<n> or more monsters within <radius> are NOT attacking you - there is still something left to collect",
+    avail = avail_aggro, fired = ev_free_mobs,
   },
   {
     kind = .Player_Near, name = "player_near", title = "Player nearby", cat = .Sense, params = PARAMS_PLAYER_RADIUS[:],
@@ -1157,6 +1316,45 @@ EVENTS := [?]Event_Def {
     kind = .At_Position, name = "at_position", title = "I'm at the spot", cat = .Sense, params = PARAMS_COORD_RADIUS[:],
     blurb = "you are within <radius> of that world point - the teleport / zone-change confirmation",
     avail = avail_attached, fired = ev_at_position,
+  },
+  {
+    kind = .At_Stop, name = "at_stop", title = "I'm at a stop", cat = .Move, params = PARAMS_AT_STOP[:],
+    blurb = "you are within <radius> of the route stop with that name - how a rule fires at one PLACE on a route rather than everywhere along it",
+    avail = avail_attached, fired = ev_at_stop,
+  },
+  {
+    kind = .In_Section, name = "in_section", title = "I'm in a section", cat = .Move, params = PARAMS_SECTION[:],
+    blurb = "the stop the route is walking to belongs to that section - true for the whole run of stops, where 'at_stop' is true only near one",
+    avail = avail_attached, fired = ev_in_section,
+  },
+  {
+    kind = .Route_Done, name = "route_done", title = "Route finished", cat = .Move, params = {},
+    blurb = "a route set to run ONCE has been walked to its last stop ('WHEN route finished DO stop' is how a dungeon run ends)",
+    avail = avail_attached, fired = ev_route_done,
+  },
+  {
+    kind = .Lane_Painted, name = "lane_painted", title = "A lane is painted", cat = .Move, params = {},
+    blurb = "you have painted a lane on the radar (right-drag the attack-range ring) and it has not been swept yet - " +
+    "pair it with 'sweep_lane' to drive it, or with 'mob_in_range' to clear the circle you are standing in first",
+    avail = avail_attached, fired = ev_lane_painted,
+  },
+  {
+    kind = .In_World, name = "in_world", title = "In the world", cat = .Sense, params = {},
+    blurb = "you are standing in the world with a drawable character - false at the login screen and for the whole of a loading screen, " +
+    "which is what a behaviour that logs out and back in waits on ('not in_world' is 'the world is gone')",
+    avail = avail_attached, fired = ev_in_world,
+  },
+  {
+    kind = .Window_Open, name = "window_open", title = "A window is open", cat = .Sense, params = PARAMS_WINDOW_TITLE[:],
+    blurb = "one of the client's own windows whose title contains this text is on screen - how a rule waits for a dialog " +
+    "instead of guessing at a sleep ('wnd tree' lists what is open)",
+    avail = avail_window_tree, fired = ev_window_open,
+  },
+  {
+    kind = .On_Map, name = "on_map", title = "On a map", cat = .Sense, params = PARAMS_MAP_ID[:],
+    blurb = "you are standing on this map - what a zone change is really asking, and the only test a dungeon " +
+    "cannot pass by sitting on top of a town's coordinates ('waypoints status' prints the map you are on)",
+    avail = avail_attached, fired = ev_on_map,
   },
   {
     kind = .Pet_Active, name = "pet_active", title = "Pet is out", cat = .Sense, params = {},
@@ -1202,6 +1400,11 @@ EVENTS := [?]Event_Def {
     kind = .Stuck, name = "stuck", title = "Walk got stuck", cat = .Move, params = {},
     blurb = "a walk stopped making progress (posted by walk_to before it gives up)",
     fired = ev_stuck,
+  },
+  {
+    kind = .Key_Pressed, name = "key_pressed", title = "I press a key", cat = .System, params = PARAMS_KEY_PRESSED[:],
+    blurb = "YOU are holding that key down - the hand-operated trigger. With 'once' the rule fires one time per press; with 'while' it runs for exactly as long as you hold it",
+    fired = ev_key_pressed,
   },
   {
     kind = .Var_Is, name = "var_is", title = "Variable equals", cat = .Vars, params = PARAMS_VAR_IS[:],
@@ -1620,9 +1823,20 @@ Rung_Opts :: struct {
   melee, engage, min_gain, max_detour: f64,
 }
 
-// The context the rungs score against. Mirrors tc_finish_select's exactly - same ladder, same inputs -
-// with one deliberate difference: every rung ENABLE is forced on, because in a chart the node's
-// presence is the enable and this block was asked for by name.
+// The context the rungs score against. Mirrors tc_finish_select's exactly - same ladder, same inputs.
+//
+// AN ENABLE IS NOT ALWAYS A PREFERENCE, and flattening the two is what broke `auto`. The rule that used
+// to be written here - "every rung ENABLE is forced on, because in a chart the node's presence is the
+// enable" - was true when each rung was its own pick_* node you placed deliberately. It is wrong for
+// avoid_on, which is not a setting at all: it is a TRANSIENT one-shot flag, armed by auto_skip_blocked
+// when a walk jams and meant to be spent on the very next pick. Forced true it never got spent, and
+// since rung_avoid outranks the in-range rung and has no distance bound, one jam early in a session
+// left the picker preferring a whole half of the field for the rest of the run - the "it targets a far
+// mob instead of the ones in range" report. Pre-cutover this path was pre-select, which set
+// avoid_on = FALSE outright for exactly this reason.
+//
+// So: sweep_on is genuinely forced (the block form is `in_range`, chosen by argument), and avoid_on
+// reads the live flag like every other caller.
 @(private = "file")
 script_pick_ctx :: proc(ctx: ^Behaviour_Context, opts: Rung_Opts) -> (pick_context: Pick_Ctx, ok: bool) {
   s := ctx.session
@@ -1658,7 +1872,7 @@ script_pick_ctx :: proc(ctx: ^Behaviour_Context, opts: Rung_Opts) -> (pick_conte
     gate               = reach_gate_active(s),
     sweep_on           = false, // pick_in_range is the block form of the sweep short-circuit
     fence_on           = s.fence.active,
-    avoid_on           = true,
+    avoid_on           = s.auto_avoid_on, // one-shot, NOT a setting - see the header above
     avoid_dir          = s.auto_avoid_dir,
     last_kill_set      = s.last_kill_set,
     last_kill_pos      = s.last_kill_pos,
@@ -1666,6 +1880,7 @@ script_pick_ctx :: proc(ctx: ^Behaviour_Context, opts: Rung_Opts) -> (pick_conte
     engage             = engage,
     recent             = s.tc_recent[:],
     blocked            = s.auto_blocked[:],
+    density_on         = s.layout.density_on,
     density            = run.cand_dens,
     min_gain           = min_gain,
     max_detour         = max_detour,
@@ -1682,16 +1897,30 @@ script_run_rung :: proc(ctx: ^Behaviour_Context, rung: Rung_Fn, opts := Rung_Opt
   s := ctx.session
   run := &s.script
   if len(run.cands) == 0 {
+    script_trace(s, 0, .Note, "pick: nothing scanned")
     return .Failed // nothing scanned, or the last scan found nothing
   }
   pick_context, ok := script_pick_ctx(ctx, opts)
   if !ok {
+    script_trace(s, 0, .Note, "pick: could not read the player/world anchors")
     return .Failed
   }
   idx, stage := rung(s, run.cands[:], pick_context, nil)
   if idx < 0 {
+    // WHY nothing was eligible. This is the line that turns "it noticed something and stopped" into a
+    // sentence - the reasons were always computed by tc_cand_reason and always thrown away.
+    census := tc_skip_census(s, pick_context, run.cands[:], nil)
+    if why := tc_skip_census_text(census); why != "" {
+      script_trace(s, 0, .Note, "pick: %d candidates, none eligible (%s)", len(run.cands), why)
+    } else {
+      script_trace(s, 0, .Note, "pick: %d candidates, all eligible but no rung claimed one", len(run.cands))
+    }
     return .Failed
   }
+  // WHICH RUNG WON. `stage` was set here and went nowhere, which is why "stay on pack" could not be
+  // argued about: the tally on the status line is the old tdbg stage column, rebuilt against the rules.
+  s.pick_stage_counts[stage] += 1
+  script_trace(s, 0, .Note, "pick: %s (pack %d)", tc_stage_name(stage), idx < len(run.cand_dens) ? run.cand_dens[idx] : 0)
   c := run.cands[idx]
   run.pick = Script_Pick {
     set   = true,
@@ -1749,11 +1978,13 @@ script_consume_batch :: proc(ctx: ^Behaviour_Context) -> bool {
   run.cand_at = ctx.now
   run.pick = {} // a new batch invalidates the previous pass's choice
 
-  // Pack sizes for the cluster/density rungs. Always computed: it is O(n^2) over a list of tens, which
-  // is nothing next to the scan that produced it, and a chart may add a density rung at any time.
+  // Pack sizes for the cluster/density rungs - only when the feature is ON. It is O(n^2) over a list of
+  // tens, so the cost is not the reason; the reason is that a sized density array is half of what those
+  // rungs test, and computing one while the feature is off leaves the picker one missing check away
+  // from steering by pack size without anyone asking it to.
   delete(run.cand_dens)
   run.cand_dens = nil
-  if len(run.cands) > 0 {
+  if s.layout.density_on && len(run.cands) > 0 {
     _, engage := pick_ranges(s)
     // context.allocator, NOT the default temp: this batch is read on later ticks, and behaviour_tick
     // free_all's the scratch arena temp points at every tick.
@@ -1952,8 +2183,26 @@ approach_poll :: proc(ctx: ^Behaviour_Context, step: ^Script_Step, opts: Approac
 
   // Reached the waypoint and still short of the target: aim the next leg. The mob has almost certainly
   // moved since the last one was chosen, so this re-reads it rather than continuing an old line.
+  //
+  // THE REACH PROBE IS DEBOUNCED, and it has to be. cand_reachable is a straight-LINE test, and a
+  // multi-hop approach exists precisely because the straight line is not the path: rounding a prop, or
+  // passing beside one, reads as blocked for a moment while a perfectly good route remains. Dropping
+  // the target on a single reading killed every FAR pick about 700ms in - a hop covers 40-60% of what
+  // is left, so this is the first thing that happens after one - and blacklisted a mob that was fine.
+  // Only far picks hop at all, which is why it showed up as "the pack rung never lands and the
+  // in-range rung always does", and why the ladder ground through a 25-mob cluster one give-up at a
+  // time. The locked-target watch next door has forgiven exactly this since it was written; this now
+  // uses its constant, so the two agree about how much clipping is normal.
+  //
+  // A genuinely blocked path is still caught, twice over: the second consecutive arrival fails here,
+  // and the waypoint watchdog above measures a real stall rather than predicting one.
   if reach_gate_active(s) && !sidestep && !cand_reachable(s, world, ppos, tpos) {
-    return .Failed // the next leg is blocked now
+    step.scratch.reach_blocked += 1
+    if step.scratch.reach_blocked >= REACH_BLOCKED_DEBOUNCE {
+      return .Failed // blocked on consecutive arrivals - this is not a clip, the way is shut
+    }
+  } else {
+    step.scratch.reach_blocked = 0
   }
   if !script_approach_hop(ctx, step, ppos, tpos, opts) {
     return .Failed
@@ -2013,7 +2262,7 @@ hold_poll :: proc(ctx: ^Behaviour_Context, step: ^Script_Step, grace: f64) -> St
   // where we will be standing when it dies), so the scan_mobs after the kill completes immediately.
   // This is all `preselect on|off` means now - there is no cache to invalidate, just a scan started
   // early or not.
-  if !sc.flag && !s.scan_job.active && !s.scan_job.res_ready {
+  if s.preselect_on && !sc.flag && !s.scan_job.active && !s.scan_job.res_ready {
     if world, player, _, aok := tc_resolve_anchors(s); aok {
       if tpos, tok := engine.read_vec3(s.proc_info.handle, focus + uintptr(s.layout.pos_off)); tok {
         sc.flag = true
@@ -2038,8 +2287,8 @@ hold_poll :: proc(ctx: ^Behaviour_Context, step: ^Script_Step, grace: f64) -> St
   case d < sc.best - PROGRESS_EPS:
     sc.best = d
     sc.progress_at = ctx.now
-  case ctx.now - sc.progress_at >= STUCK_NS:
-    return .Failed // jammed on geometry while still far from it
+  case s.auto_stuck_on && ctx.now - sc.progress_at >= STUCK_NS:
+    return .Failed // jammed on geometry while still far from it ('stuck off' holds on instead)
   }
 
   // Reach re-check: a mob can be dragged behind cover after it was locked. Probed on a slow cadence and
@@ -2084,10 +2333,25 @@ script_world_ptr :: proc(session: ^Session) -> uintptr {
 // and in a rule list that aborts the rule and re-reads from the top - which is what the fail wire to
 // skip_target used to spell out. Blacklisting still happens, here, because that is not control flow.
 
-// How often the attack key is re-pressed during a fight. The corpus arrived at ~1.2s by hand (every
-// chart pairs press_key with `wait 1.2`), which is about one swing - fast enough to recover from an
-// interrupted one, slow enough not to spam the client with input it throws away.
-KILL_REPRESS_NS :: i64(1_200_000_000)
+// How often the attack key is re-pressed during a fight, press-to-press.
+//
+// IT USED TO BE A HARDCODED 1.2s - about one swing - on the reasoning that the client keeps swinging by
+// itself and a re-press only has to recover an interrupted one. That reasoning covers the SWING and
+// nothing else the key does. Pressing attack is also what makes the client PATH TO THE TARGET, which is
+// how `kill` closes distance now that it does not walk itself, so a slow cadence is a slow walk-in as
+// well as a slow fight - and it made the tool's own pressing worse than the in-game macro it exists to
+// replace. It is `attack_rate_ms` in flyff.cfg now (`set attack_rate_ms <n>`), defaulting to ~10/sec.
+//
+// Floored at KEY_HOLD_NS: the press has to stay down long enough for the client to sample it once, so a
+// cadence shorter than the dwell would mean releasing and re-pressing inside a single frame - which is
+// the bug verb_press_tick was written to fix in the first place.
+kill_repress_ns :: proc(session: ^Session) -> i64 {
+  ms := session.layout.attack_rate_ms
+  if ms <= 0 {
+    ms = FLYFF_ATTACK_RATE_MS
+  }
+  return max(i64(ms) * 1_000_000, KEY_HOLD_NS)
+}
 
 Kill_Phase :: enum {
   Scan, // one background enumeration
@@ -2106,7 +2370,7 @@ PARAMS_KILL := [?]Param_Spec {
   },
   {
     name = "key", kind = .Key, optional = true, title = "Attack key",
-    help = "The hotkey to attack with, such as F2. Pressed on a cadence for as long as the fight lasts. Leave empty if something else is doing the attacking (an armed interrupt, or you).",
+    help = "The hotkey to attack with, such as F2. Pressed on a cadence for as long as the fight lasts. Leave empty if something else is doing the attacking (an always-on behaviour, or you).",
   },
   {
     name = "stop_within", kind = .Num, optional = true, def = 0, unit = "u", title = "Stop within", max_value = 200,
@@ -2119,6 +2383,10 @@ PARAMS_KILL := [?]Param_Spec {
   {
     name = "in_range", kind = .Num, optional = true, def = 0, unit = "bool", title = "Only what is in reach",
     help = "On: never walk to a monster - take only what is already within attack range. This is what keeps a sweep on its lane.",
+  },
+  {
+    name = "walk_in", kind = .Num, optional = true, def = 0, unit = "bool", title = "Walk there myself",
+    help = "Off (the default): lock the monster and let the GAME walk you in - pressing the attack key makes the client path to its target, using the client's own pathfinding. On: drive the approach with waypoint hops instead, which is what you want when something else is doing the damage, or with 'Never give up' (side-stepping is walking).",
   },
 }
 
@@ -2144,7 +2412,7 @@ verb_press_tick :: proc(ctx: ^Behaviour_Context, step: ^Script_Step, raw: string
   }
   // Still down, or not due yet. The cadence is measured press-to-press, so the dwell comes out of the
   // interval rather than being added to it.
-  if step.scratch.vk != 0 || ctx.now - step.scratch.deadline < KILL_REPRESS_NS {
+  if step.scratch.vk != 0 || ctx.now - step.scratch.deadline < kill_repress_ns(s) {
     return
   }
   // A blank key means something else is doing the damage - an armed interrupt, or the player. That is
@@ -2182,6 +2450,22 @@ kill_opts :: proc(step: ^Script_Step) -> Approach_Opts {
   }
 }
 
+// Should this `kill` drive the walk itself?
+//
+// DEFAULT NO, and that is how `auto` worked for its whole life before the rule-list cutover: it locked
+// the mob and the CLIENT walked you in, because pressing the attack key makes Neuz path to its target.
+// The client's own pathfinding beats waypoint hops - it knows the navmesh, we are raycasting straight
+// lines - so the walk was never ours to do. The cutover folded the approach into the verb
+// unconditionally, which is when `auto` started wandering between packs and dropping mobs mid-walk.
+//
+// SIDESTEP FORCES IT ON. "Never give up, step around the obstacle" IS walking; honouring the default
+// there would leave `hunt` locking a mob it has no way of reaching. One place decides, so the two
+// arguments cannot be set to a combination that means nothing.
+@(private = "file")
+kill_walks_itself :: proc(step: ^Script_Step) -> bool {
+  return step.action.nums[3] != 0 || step.action.nums[1] != 0
+}
+
 act_kill_start :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> Step_Status {
   s := ctx.session
   // The block's own names are the chart's answer; `auto 'Aibatt'` is a RUN-SCOPED override of it - the
@@ -2193,9 +2477,18 @@ act_kill_start :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> Step_Stat
   script_set_cand_names(&s.script, spec)
   step.scratch.phase = int(Kill_Phase.Scan)
   if script_consume_batch(ctx) {
-    step.scratch.phase = int(Kill_Phase.Pick) // a prefetched batch was waiting - no wait at all
-    return .Running
+    // A batch prefetched during the last fight was waiting, so "no wait at all" can mean exactly that:
+    // pick and lock in THIS tick rather than returning and letting the poll do it 20ms later. That
+    // hand-back was the second half of the post-kill delay (see rules_walk) - between them a kill cost
+    // two idle watcher ticks before the next target was selected, where the graph's walker chained
+    // scan -> ladder -> lock without ever yielding.
+    step.scratch.phase = int(Kill_Phase.Pick)
+    return act_kill_poll(ctx, step)
   }
+  // No prefetched batch, so this pick has to wait on a full enumeration - which is the expensive one.
+  // Worth a trace row: it is the difference between an instant re-target and a visible pause, and
+  // without it "picking felt slow" has no evidence behind it.
+  script_trace(s, step.id, .Note, "kill: no prefetched batch - waiting on a fresh scan")
   if !script_request_scan(ctx) {
     return .Failed
   }
@@ -2252,7 +2545,14 @@ act_kill_poll :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> Step_Statu
         return .Running
       }
       run.pick.pos = tpos
-      s.auto_avoid_on = false // one-shot steer hint, consumed by a pick that stuck
+      auto_avoid_clear(s) // one-shot steer hint, consumed by a pick that stuck
+      // The mob is LOCKED at this point, whichever way we get to it - so with the walk left to the
+      // client there is nothing between the pick and the fight, and the attack key starts landing on
+      // the tick the target lights up. See kill_walks_itself.
+      if !kill_walks_itself(step) {
+        kill_begin_fight(ctx, step)
+        return .Running
+      }
       step.scratch.phase = int(Kill_Phase.Approach)
       switch approach_start(ctx, step, opts) {
       case .Done:
@@ -2323,18 +2623,40 @@ kill_begin_fight :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) {
 
 // Blacklist it and fail. `steer=true` because we jammed trying to reach it, so the obstacle is roughly
 // in its direction and the avoid rung should prefer the other side next pass.
+//
+// THE ABORT THIS CAUSES MUST NOT STAND ASIDE. Dropping a mob blacklists it for BLOCKED_NS, so the pick
+// that follows is choosing from a strictly smaller pool and cannot come back with the same answer -
+// which is exactly the condition that makes an immediate retry safe (see RULE_ABORT_BACKOFF_NS). The
+// half-second was landing on every jam, lost target and refused walk-in, and on a one-rule list like
+// `auto` there is nothing below to spend it on.
 @(private = "file")
 kill_give_up :: proc(ctx: ^Behaviour_Context, step: ^Script_Step, reason: string) -> Step_Status {
   s := ctx.session
   run := &s.script
-  if run.pick.set {
-    ppos, _ := read_player_pos(s)
-    tpos, _ := engine.read_vec3(s.proc_info.handle, run.pick.obj + uintptr(s.layout.pos_off))
-    auto_skip_blocked(s, run.pick.obj, ppos, tpos, reason, true, ctx.now)
-    run.pick.set = false
-  } else {
-    clear_focus(s)
+  // THE OBJECT, NOT run.pick.set. Several of the approach's exits clear `set` on their way out - the
+  // mob died mid-walk, it drifted outside the fence, its position went unreadable - and this used to
+  // read that as "there was nothing to give up on" and fall through to a bare clear_focus. So the
+  // failures most likely to repeat were exactly the ones that blacklisted NOTHING, leaving the next
+  // pick free to return the same mob and walk at it again. `obj` outlives `set`, and scratch.obj is
+  // what the approach and the hold were actually working on, so between them there is always an answer.
+  obj := run.pick.obj
+  if obj == 0 {
+    obj = step.scratch.obj
   }
+  if obj == 0 {
+    clear_focus(s)
+    return .Failed
+  }
+  ppos, _ := read_player_pos(s)
+  tpos, _ := engine.read_vec3(s.proc_info.handle, obj + uintptr(s.layout.pos_off))
+  name, _ := read_mover_name(s, obj)
+  // The console line auto_skip_blocked prints goes to whoever is watching the REPL; the trace row is
+  // for whoever asks afterwards why the run has thirty aborts, which is the question that has no
+  // answer without it.
+  script_trace(s, step.id, .Note, "kill: gave up on '%s' - %s (blacklisted %.0fs)", name, reason, f64(BLOCKED_NS) / 1e9)
+  auto_skip_blocked(s, obj, ppos, tpos, reason, true, ctx.now)
+  run.pick = {}
+  run.abort_made_progress = true // the pool shrank - retry immediately rather than standing aside
   return .Failed
 }
 
@@ -2352,18 +2674,14 @@ kill_target_died :: proc(ctx: ^Behaviour_Context) -> bool {
   return ok && hp <= 0
 }
 
-// Everything auto did at its kill site: the tally, the leaderboard attribution, the per-species count
-// `kills_of` reads, the kill anchor the pocket/cluster rungs rank from, and the radar's laser + zap.
+// The verb's kill site. Everything a kill MEANS lives in record_kill_event (the tally, the leaderboard
+// attribution, the per-species count `kills_of` reads, the anchor the pocket/cluster rungs rank from,
+// the radar laser + zap); what is left here is the console line, which is this caller's alone.
 @(private = "file")
 kill_count :: proc(ctx: ^Behaviour_Context) {
   s := ctx.session
   run := &s.script
-  s.auto_count += 1
-  lb_record_kill(s, run.pick.obj)
-  script_note_kill(s, run.pick.obj)
-  s.last_kill_pos = run.pick.pos
-  s.last_kill_set = true
-  record_kill_event(s, run.pick.pos, ctx.now)
+  record_kill_event(s, run.pick.obj, run.pick.pos, ctx.now)
   // auto_stats measures from auto_start, which cli_auto sets. A chart started directly never went
   // through it, so without this the rate is computed against a zero epoch.
   if s.auto_start == 0 {
@@ -2391,6 +2709,14 @@ PARAMS_PATROL := [?]Param_Spec {
   },
 }
 
+@(rodata)
+PARAMS_ROUTE_GOTO := [?]Param_Spec {
+  {
+    name = "where", kind = .Str, title = "Stop or section",
+    help = "The name of a stop on the route, or of a section - a section means its FIRST stop. Nothing walks: the cursor moves, and the next 'Patrol a route' sets off for it.",
+  },
+}
+
 @(private = "file")
 patrol_route_name :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> string {
   if named := strings.trim_space(script_arg(ctx, step.action.strs[0])); named != "" {
@@ -2398,6 +2724,26 @@ patrol_route_name :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> string
   }
   return ctx.session.script.route
 }
+
+PATROL_PHASE_WALK :: 0
+PATROL_PHASE_DWELL :: 1
+
+// A stalled leg's recovery ladder, and the budget above it.
+//
+// RUNG 1 IS A NUDGE AND A JUMP - re-issue the destination (the client does sometimes just need telling
+// again) and jump, which clears the step, ledge or body that causes most of these and costs nothing
+// when it does not. The rest are sidesteps, flipping side each time so a dead end is eventually tried
+// from the other direction; they reuse hunt_sidestep_point, which `kill` has been proving for months.
+//
+// One ladder is ~4 x STUCK_NS, i.e. about ten seconds, and a stop gets PATROL_ATTEMPTS_MAX of them. So
+// roughly half a minute of genuinely trying before the route is declared blocked - which is what makes
+// stopping the behaviour a reasonable answer rather than a hair trigger.
+PATROL_RECOVER_MAX :: 4
+PATROL_ATTEMPTS_MAX :: 3
+
+// A gap between polls longer than this means the leg was not running - a higher rule had control, or
+// the machine was paused. The tick is ~20ms, so anything approaching half a second is a suspension.
+PATROL_RESUME_GAP_NS :: i64(400_000_000)
 
 act_patrol_start :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> Step_Status {
   s := ctx.session
@@ -2410,47 +2756,277 @@ act_patrol_start :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> Step_St
     script_trace(s, step.id, .Error, "patrol: no route named, and the behaviour has none")
     return .Failed
   }
-  set, ok := waypoint_read(name)
-  if !ok || len(set.waypoints) == 0 {
-    script_trace(s, step.id, .Error, "patrol: no route '%s' (or it has no stops)", name)
-    if ok {
-      waypoint_set_free(&set)
+  // A `patrol <other route>` SWITCHES THE RUN onto that route, cursor and all. One route at a time is
+  // the honest model: the cursor lives on the run, so two routes walked alternately would have shared
+  // it and interleaved into nonsense. It also means everything downstream - the poll, `at stop`,
+  // `in section`, the radar overlay - can just read run.route_set.
+  if name != run.route {
+    waypoint_set_free(&run.route_set)
+    delete(run.route)
+    run.route = strings.clone(name)
+    if set, ok := waypoint_read(name); ok {
+      run.route_set = set
     }
+    run.route_stop, run.route_pass, run.route_attempts = 0, 0, 0
+    run.route_done = false
+  }
+  if len(run.route_set.waypoints) == 0 {
+    script_trace(s, step.id, .Error, "patrol: no route '%s' (or it has no stops)", name)
     return .Failed
   }
-  defer waypoint_set_free(&set)
-
-  if run.route_stop < 0 || run.route_stop >= len(set.waypoints) {
+  // A `once` route that has been walked to the end. It ENDS THE RUN rather than merely failing, and the
+  // difference matters: a bare failure would abort the rule, the list would re-read, `always` would
+  // select patrol again, and the behaviour would spin failing at 50Hz forever with nothing to show for
+  // it. A rule above this one still gets first refusal - `WHEN route finished DO <anything>` runs
+  // before patrol is ever reached - so this is the default for a behaviour that did not say.
+  if run.route_done {
+    script_trace(s, step.id, .Note, "patrol: route '%s' is finished (it runs once) - stopping", name)
+    run.stop_requested = true
+    return .Failed
+  }
+  if run.route_stop < 0 || run.route_stop >= len(run.route_set.waypoints) {
     run.route_stop = 0
   }
-  stop := set.waypoints[run.route_stop]
+
+  stop := run.route_set.waypoints[run.route_stop]
   ppos, pok := read_player_pos(s)
   if !pok {
     return .Failed
   }
   // Y comes from the player: the walk is horizontal and the client owns the ground height. Same rule
   // walk_to follows, and the reason a route does not store Y at all.
-  dest := [3]f32{stop.position[0], ppos[1], stop.position[1]}
-  if !write_dest_pos(s, ppos, dest) {
+  step.scratch.leg_dest = {stop.position[0], ppos[1], stop.position[1]}
+  step.scratch.phase = PATROL_PHASE_WALK
+  step.scratch.fails = 0
+  step.scratch.polled_at = ctx.now
+  step.scratch.dwell_ns = script_secs_ns(f64(stop.dwell))
+  if !patrol_aim(ctx, step, ppos) {
     return .Failed
   }
-  remote_send_snapshot(s)
-  step.scratch.wp = dest
-  step.scratch.best = engine.dist_horizontal(ppos, dest)
-  step.scratch.progress_at = ctx.now
-  // Advance the cursor NOW, not on arrival: a stop we gave up on must not be retried forever, and an
-  // interrupt that ends the run mid-leg should resume at the next stop rather than re-walk this one.
-  run.route_stop = (run.route_stop + 1) % len(set.waypoints)
+  // A JUMP STOP jumps AND STILL WALKS. The destination write above has already turned the character to
+  // face it, so the jump is directional, and the walk that follows finishes the approach - which is
+  // exactly what the graph original did with a `jump_to` node pointed at the same coordinates as the
+  // `walk_to` after it. Jumping without walking would clear the ledge and stop short of the stop.
+  if stop.move == .Jump {
+    act_jump_start(ctx, step) // a refused jump is the client's own guard talking; the walk continues
+  }
   return .Running
 }
 
-// Arrival, progress and the stuck escape are all exactly walk_to's - a leg of a patrol IS a walk.
+// Aim the character at the leg's destination and re-arm the progress watchdog. THE ONE PLACE a patrol
+// leg issues a destination, which is what stops the watchdog being left measuring against a point
+// nothing is walking to - the bug shape that makes a stall detector either fire constantly or never.
+@(private = "file")
+patrol_aim :: proc(ctx: ^Behaviour_Context, step: ^Script_Step, ppos: [3]f32) -> bool {
+  if !write_dest_pos(ctx.session, ppos, step.scratch.leg_dest) {
+    return false // refused (an avoid(!) fence zone) or the player could not be resolved
+  }
+  remote_send_snapshot(ctx.session)
+  step.scratch.wp = step.scratch.leg_dest
+  step.scratch.best = engine.dist_horizontal(ppos, step.scratch.leg_dest)
+  step.scratch.progress_at = ctx.now
+  return true
+}
+
+// One leg of a route: walk to the stop, recover if the way is blocked, hold there if it asks, and hand
+// control back. It is NOT act_walk_poll any more, and the difference is the whole point.
+//
+// WHAT act_walk_poll DID, AND WHY IT WAS WRONG HERE. Stalling for STUCK_NS made it post `Stuck`, print
+// "moving on" and return DONE - i.e. report success. Nothing downstream could tell arriving from
+// giving up, and because the cursor advanced at set-off the stop was silently abandoned: jammed at stop
+// 12, the character set off for 13 having never been to 12, frequently on a line straight back through
+// whatever had blocked it. That is the behaviour this replaces.
+//
+// The dwell at the end is the answer to "the scan needs longer here", and it is worth being clear about
+// why it works: the block stays Running, and the rule list is re-arbitrated every tick regardless of
+// what a block is doing, so a monster appearing one second into a four-second dwell hands control to
+// the rule that cares on that tick.
 act_patrol_poll :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> Step_Status {
-  return act_walk_poll(ctx, step)
+  s := ctx.session
+  run := &s.script
+
+  // Holding at a stop already reached. The cursor moved on when we arrived, so there is nothing left
+  // here but the clock - and the deadline is WALL TIME on purpose: if a monster interrupted the hold,
+  // the monster is what the hold was there to find, and it should not then be served a second time.
+  if step.scratch.phase == PATROL_PHASE_DWELL {
+    return ctx.now >= step.scratch.deadline ? .Done : .Running
+  }
+
+  ppos, pok := read_player_pos(s)
+  if !pok {
+    return .Running // transient read failure - keep walking
+  }
+  // The destination's Y follows the player: the ground height under a stop is the client's business and
+  // ours moves as we walk.
+  step.scratch.leg_dest[1] = ppos[1]
+
+  // RESUMED after something more urgent had control (rule 4: interruption resumes, it does not
+  // restart). The fight moved the character and overwrote the destination, and the watchdog has been
+  // counting the whole of it as no progress - so re-aim and re-arm rather than calling it a stall.
+  // Without this a leg would burn a recovery rung on every kill and "fail" after four interruptions
+  // with nothing ever having blocked it.
+  gap := step.scratch.polled_at != 0 && ctx.now - step.scratch.polled_at > PATROL_RESUME_GAP_NS
+  step.scratch.polled_at = ctx.now
+  if gap {
+    patrol_aim(ctx, step, ppos)
+    return .Running
+  }
+
+  if engine.dist_horizontal(ppos, step.scratch.leg_dest) <= SWEEP_ARRIVE {
+    return patrol_arrived(ctx, step)
+  }
+  // Reached a SIDESTEP waypoint without reaching the stop: aim at the stop again from the new angle.
+  // That is what a sidestep buys - a different line, not a different destination.
+  if engine.dist_horizontal(ppos, step.scratch.wp) <= SWEEP_ARRIVE {
+    patrol_aim(ctx, step, ppos)
+    return .Running
+  }
+
+  // Progress watchdog, against whatever point is currently being walked to.
+  d := engine.dist_horizontal(ppos, step.scratch.wp)
+  if d < step.scratch.best - PROGRESS_EPS {
+    step.scratch.best = d
+    step.scratch.progress_at = ctx.now
+    return .Running
+  }
+  if ctx.now - step.scratch.progress_at < STUCK_NS {
+    return .Running // still walking
+  }
+
+  // STALLED. Post the signal on every stall, not only the ones we give up on: `WHEN walk got stuck DO
+  // ...` is a rule somebody may have written, and it should see the first one.
+  behaviour_raise(s, .Stuck, Behaviour_Signal{at = ctx.now, num = f64(d)})
+  step.scratch.fails += 1
+  if step.scratch.fails > PATROL_RECOVER_MAX {
+    return patrol_leg_failed(ctx, step)
+  }
+  if step.scratch.fails == 1 {
+    patrol_aim(ctx, step, ppos)
+    act_jump_start(ctx, step)
+    script_trace(s, step.id, .Note, "patrol: stalled short of stop %d - nudge and jump", run.route_stop + 1)
+    return .Running
+  }
+  // Flip on every attempt rather than every HUNT_SIDESTEP_FLIP: a route leg gets four tries total,
+  // where a hunt has as many as the fight lasts, so alternating immediately is what actually samples
+  // both sides of an obstacle inside the budget.
+  s.hunt_side_flip = step.scratch.fails % 2 == 0
+  wp := hunt_sidestep_point(s, ppos, step.scratch.leg_dest, s.hunt_side_flip)
+  if !write_dest_pos(s, ppos, wp) {
+    return patrol_leg_failed(ctx, step)
+  }
+  remote_send_snapshot(s)
+  step.scratch.wp = wp
+  step.scratch.best = engine.dist_horizontal(ppos, wp)
+  step.scratch.progress_at = ctx.now
+  script_trace(s, step.id, .Note, "patrol: stepping around toward stop %d (%s)", run.route_stop + 1, s.hunt_side_flip ? "left" : "right")
+  return .Running
+}
+
+// Arrived at the stop. THE CURSOR MOVES HERE, which is the whole difference from the old behaviour -
+// a stop is owed until it is actually reached, so an interrupt mid-leg resumes it rather than skipping
+// it, and a leg that gives up has not quietly consumed it either.
+@(private = "file")
+patrol_arrived :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> Step_Status {
+  run := &ctx.session.script
+  next, pass, done := waypoint_route_advance(run.route_set, run.route_stop, run.route_pass)
+  run.route_stop, run.route_pass = next, pass
+  run.route_attempts = 0
+  if done {
+    run.route_done = true
+  }
+  if step.scratch.dwell_ns <= 0 {
+    return .Done
+  }
+  // This stop holds. Halt first: the destination write is still live, and a dwell that drifted the
+  // last couple of units would be a dwell somewhere else.
+  move_stop(ctx.session)
+  step.scratch.phase = PATROL_PHASE_DWELL
+  step.scratch.deadline = ctx.now + step.scratch.dwell_ns
+  return .Running
+}
+
+// The recovery ladder is spent. Count it against the STOP and, when the budget is gone, END THE RUN.
+//
+// STOPPING RATHER THAN SKIPPING ON. The stops of a route are in an order for a reason, and a bot that
+// quietly walks half a lap for an hour because one leg is blocked is worse than one that stops and says
+// which stop it was - you can go and look at that stop. Everything above this is what makes it safe:
+// ~10s of recovery per leg and PATROL_ATTEMPTS_MAX legs, so a transient jam (somebody standing in a
+// doorway, a mob body) never reaches here.
+@(private = "file")
+patrol_leg_failed :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> Step_Status {
+  s := ctx.session
+  run := &s.script
+  run.route_attempts += 1
+  label := waypoint_label(run.route_set, run.route_stop)
+  if run.route_attempts < PATROL_ATTEMPTS_MAX {
+    script_trace(
+      s,
+      step.id,
+      .Warn,
+      "patrol: could not reach stop %d '%s' (try %d of %d)",
+      run.route_stop + 1,
+      label,
+      run.route_attempts,
+      PATROL_ATTEMPTS_MAX,
+    )
+    return .Failed // the rule aborts; the list re-reads and this same stop is tried again
+  }
+  script_trace(s, step.id, .Error, "patrol: stop %d '%s' is unreachable - stopping", run.route_stop + 1, label)
+  fmt.printf("\n[script] patrol: cannot reach stop %d '%s' after %d tries - the route is blocked, stopping.\n", run.route_stop + 1, label, run.route_attempts)
+  fmt.print("memscan> ")
+  run.stop_requested = true
+  return .Failed
 }
 
 act_patrol_exit :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) {
   move_stop(ctx.session)
+}
+
+// --- route_goto ---------------------------------------------------------------------------------
+//
+// THE ROUTE'S ONE PIECE OF CONTROL FLOW THAT A RULE CAN DRIVE. `patrol` walks the cursor forward and
+// `waypoint_route_advance` decides where forward is; nothing else could move it, which meant a route
+// could be repeated a FIXED number of times (Route_Section.repeat) but never "until the thing I came
+// here for is dead".
+//
+// THE SHAPE IT EXISTS FOR - the wilds totem pockets, which the node graph did with edges and the first
+// rule-list conversion silently dropped. Three stops ring a totem's spawn, and the graph wired each
+// failed scan back into the previous stop, so the ring was infinite: it could not leave without the
+// kill. As a rule that is `WHEN at the last stop of the pocket AND that totem is not dead yet DO send
+// the route back to the pocket`.
+//
+// IT DOES NOT WALK, and that is what keeps it composable. Moving the cursor is instant and the block is
+// Done on the spot, so it cannot be interrupted half-applied and it does not fight `patrol` for the
+// character - the next patrol leg simply sets off somewhere else.
+//
+// A rule that does this must be `once`. A `while` one would re-apply the rewind every tick, win the
+// list every tick (it always succeeds, so there is no abort backoff to stand it aside), and starve the
+// patrol it is trying to steer - the character would stand on the stop forever.
+act_route_goto_start :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> Step_Status {
+  s := ctx.session
+  run := &s.script
+  want := strings.trim_space(script_arg(ctx, step.action.strs[0]))
+  if want == "" {
+    script_trace(s, step.id, .Error, "route_goto: no stop or section named")
+    return .Failed
+  }
+  if len(run.route_set.waypoints) == 0 {
+    script_trace(s, step.id, .Error, "route_goto '%s': the behaviour has no route to move", want)
+    return .Failed
+  }
+  index, found := waypoint_find(run.route_set, want)
+  if !found {
+    script_trace(s, step.id, .Error, "route_goto: route '%s' has no stop or section called '%s'", run.route, want)
+    return .Failed
+  }
+  run.route_stop = index
+  run.route_pass = 0
+  run.route_attempts = 0 // a re-walk is a fresh attempt at the leg, not a continuation of a failed one
+  // A `once` route that had run off the end is walking again, so the latch has to come off with the
+  // cursor - otherwise the next patrol reads route_done and stops the run instead.
+  run.route_done = false
+  script_trace(s, step.id, .Step, "route_goto: back to stop %d '%s'", index + 1, waypoint_label(run.route_set, index))
+  return .Done
 }
 
 // --- aoe ------------------------------------------------------------------------------------------
@@ -2469,15 +3045,25 @@ PARAMS_AOE := [?]Param_Spec {
     name = "radius", kind = .Num, optional = true, def = 0, unit = "u", title = "Range", max_value = 200,
     help = "How far the attack reaches, in world units. 0 uses the configured attack range.",
   },
+  {
+    name = "target", kind = .Num, optional = true, def = 0, unit = "bool", title = "Keep one selected",
+    help = "On: keep a monster selected while pressing, re-selecting when it dies. Some area skills refuse to fire with nothing targeted, and a self-centred one does not care - which is why this is off by default, and why every behaviour written before it is unchanged.",
+  },
+}
+
+@(private = "file")
+aoe_radius :: proc(session: ^Session, step: ^Script_Step) -> f32 {
+  radius := f32(step.action.nums[0])
+  if radius <= 0 {
+    _, radius = pick_ranges(session)
+  }
+  return radius
 }
 
 @(private = "file")
 aoe_in_range :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> bool {
   s := ctx.session
-  radius := f32(step.action.nums[0])
-  if radius <= 0 {
-    _, radius = pick_ranges(s)
-  }
+  radius := aoe_radius(s, step)
   ppos, pok := read_player_pos(s)
   if !pok {
     return false
@@ -2490,9 +3076,67 @@ aoe_in_range :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> bool {
   return false
 }
 
+// KEEP SOMETHING SELECTED WHILE PRESSING, for an area skill that refuses to fire with an empty target.
+//
+// Only when the current one is gone, so the normal path costs one `focus_obj_live` read per poll. The
+// preference is a monster ALREADY ATTACKING US: standing in a pile spamming, the thing that is going to
+// stay in range and stay alive long enough to hold the cast is one that is coming to us, not a passive
+// mob on the far edge of the circle that the next press may not even reach.
+@(private = "file")
+aoe_keep_target :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) {
+  s := ctx.session
+  if s.script.pick.set && focus_obj_live(s, s.script.pick.obj) {
+    return
+  }
+  radius := aoe_radius(s, step)
+  ppos, pok := read_player_pos(s)
+  if !pok {
+    return
+  }
+  my_id, _ := read_player_objid(s) // 0 = cannot tell; every candidate then reads as not-aggro
+  best, best_aggro := -1, false
+  best_d := f32(1e30)
+  for c, i in s.script.cands {
+    d := engine.dist_horizontal(ppos, c.pos)
+    if d > radius {
+      continue
+    }
+    // c.aggro was measured when the batch was collected, which may be a second old and is the whole
+    // question here - so re-read it rather than trusting the snapshot.
+    aggro := my_id != 0 && mob_targets_player(s, c.obj, my_id)
+    // An attacker beats a non-attacker outright; within the same class, nearest wins.
+    if best >= 0 && (best_aggro && !aggro || best_aggro == aggro && d >= best_d) {
+      continue
+    }
+    best, best_aggro, best_d = i, aggro, d
+  }
+  if best < 0 {
+    return
+  }
+  c := s.script.cands[best]
+  tpos, tok := tc_precompute_still_valid(s, c.obj, c.pos)
+  if !tok || !auto_commit_pick(s, c.obj, tpos, .Nearest, 1) {
+    return // it went away under us; the next poll looks again
+  }
+  s.script.pick = Script_Pick{set = true, obj = c.obj, pos = tpos, stage = .Nearest, pack = 1}
+  name, _ := read_mover_name(s, c.obj)
+  script_trace(s, step.id, .Note, "aoe: selected '%s' at %.1fu%s", name, best_d, best_aggro ? " (on me)" : "")
+}
+
 act_aoe_start :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> Step_Status {
   step.scratch.deadline = 0 // press on the very first poll
   step.scratch.started_at = ctx.now
+  // ANY MONSTER, SAID OUT LOUD - and this fixes a live bug rather than only tidying up.
+  //
+  // run.cand_names is set by `kill` / `aoe_roam` / `pull` and is never reset between steps, so before
+  // this line `aoe` SCANNED FOR WHATEVER THE PREVIOUS STEP WAS HUNTING. In `wilds` that is exactly the
+  // shape: a kill rule names the four totems, and the `aoe q 30 until not aggro 30` cleanup that follows
+  // it inherited those names - so its scan came back with the dead totem and nothing else, aoe_in_range
+  // said false, and the step returned .Done on its first poll. The clear that was supposed to deal with
+  // whatever came for the totem pressed nothing at all.
+  //
+  // Naming a monster is a rule ABOVE this one, the way it is everywhere else in the catalog.
+  script_set_cand_names(&ctx.session.script, "")
   if !script_request_scan(ctx) {
     return .Failed
   }
@@ -2508,11 +3152,856 @@ act_aoe_poll :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> Step_Status
   if !aoe_in_range(ctx, step) {
     return .Done // nothing left in the circle
   }
+  if step.action.nums[1] != 0 {
+    aoe_keep_target(ctx, step)
+  }
   verb_press_tick(ctx, step, step.action.strs[0])
   return .Running
 }
 
 act_aoe_exit :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) {
+  verb_press_release(ctx, step)
+  // Only drop the pick if WE took it. run.pick is shared with every other verb and the `picked`
+  // condition reads it, so clearing it unconditionally would make an `aoe` step quietly erase a
+  // selection it never made - a behaviour change for every file written before the target argument.
+  if step.action.nums[1] != 0 {
+    ctx.session.script.pick.set = false
+  }
+}
+
+// --- aoe_roam: place ground zones so they do not overlap -------------------------------------------
+//
+// THE SHAPE THIS EXISTS FOR, because neither of the other two verbs is it. `aoe` stands still and
+// presses while anything is in the circle; `kill` walks to ONE monster and fights until it dies.
+// A ground-zone AoE is neither: the zone lasts several seconds and kills whatever wanders into it, so
+// the character should never stand in it waiting - it should walk to the next group the last zone did
+// NOT reach, drop another, and keep moving. Standing still is the failure mode, not the design.
+//
+// So the whole verb is one placement decision plus a walk. It finishes after every drop rather than
+// looping internally, which is what lets a midboss appearing on top of you take the list on that tick
+// (rule 1 of the model). The zone memory therefore cannot live in the step's scratch - it is on the
+// session, cleared when a run begins.
+//
+// WHAT IT DOES NOT DO: notice whether anything actually died. The zone kills on its own over its
+// lifetime and the character is elsewhere by then, so there is nothing to watch and no kill to count.
+// That is a real difference from `kill` and is the reason this is a separate verb rather than a flag.
+
+Aoe_Zone :: struct {
+  pos: [3]f32, // where the character stood when the key went down
+  t:   i64,
+}
+
+AOE_ZONE_MAX :: 32 // a ring; a zone older than its duration is dead anyway, so this only bounds memory
+
+Aoe_Roam_Phase :: enum {
+  Scan,
+  Pick,
+  Approach,
+  Press,
+}
+
+// Remember a zone and drop the ones that have expired. Oldest-first eviction keeps the newest, which
+// are the only ones that can still overlap anything.
+@(private = "file")
+aoe_zone_record :: proc(session: ^Session, pos: [3]f32, now: i64, life: i64) {
+  live := make([dynamic]Aoe_Zone, 0, len(session.aoe_zones) + 1, context.temp_allocator)
+  for z in session.aoe_zones {
+    if now - z.t < life {
+      append(&live, z)
+    }
+  }
+  append(&live, Aoe_Zone{pos = pos, t = now})
+  clear(&session.aoe_zones)
+  start := max(0, len(live) - AOE_ZONE_MAX)
+  for i in start ..< len(live) {
+    append(&session.aoe_zones, live[i])
+  }
+}
+
+// Is <pos> already inside a zone that is still burning?
+@(private = "file")
+aoe_zone_covers :: proc(session: ^Session, pos: [3]f32, radius: f32, now: i64, life: i64) -> bool {
+  for z in session.aoe_zones {
+    if now - z.t < life && engine.dist_horizontal(z.pos, pos) <= radius {
+      return true
+    }
+  }
+  return false
+}
+
+@(rodata)
+PARAMS_AOE_ROAM := [?]Param_Spec {
+  {
+    name = "key", kind = .Key, title = "Attack key",
+    help = "The ground-zone hotkey to press once per stop, such as Q.",
+  },
+  {
+    name = "radius", kind = .Num, optional = true, def = 3, unit = "u", title = "Zone radius", max_value = 100,
+    help = "How far the zone reaches, in world units. A monster already inside a burning zone is not walked to - it is about to die anyway.",
+  },
+  {
+    name = "duration", kind = .Duration, optional = true, def = 7, title = "Zone lasts", max_value = 120,
+    help = "How long a zone keeps killing, in seconds. Only used to decide when the ground it covered is free to use again.",
+  },
+  {
+    name = "cast", kind = .Duration, optional = true, def = 0.5, title = "Stand still after", max_value = 10,
+    help = "How long to hold still after the press so the cast actually goes off. Walking away too early cancels it and nothing is cast at all - raise this if zones are not appearing.",
+  },
+  {
+    name = "recover", kind = .Duration, optional = true, def = 0.3, title = "Then wait before moving", max_value = 10,
+    help = "Extra wait after the cast before the next walk is issued. The attack animation eats a move command sent during it, which looks like standing still and attacking the same spot again - raise this if that happens.",
+  },
+}
+
+// MONSTERS ATTACKING US ARE NEVER ROAM TARGETS. Not a setting, because a Script_Action carries exactly
+// four numbers and the other four earn their slots - but also because there is no case for the other
+// behaviour here: a ranged attacker stands off at a distance plinking away, and walking to it drags the
+// roam off the ground it was working. Whatever is hitting you dies to a zone when it closes, and if it
+// never closes it is not what this verb is for. A rule ABOVE the roam is how you say "deal with that
+// first" - which is exactly what the boss rule already does.
+AOE_ROAM_IGNORE_ATTACKERS :: true
+
+// A candidate has to be this many zone-radii from every burning zone before it is worth walking to.
+//
+// THE GEOMETRY, because the obvious value is wrong. The zone is centred on the CHARACTER, not on the
+// monster, and the walk stops once the monster is inside the prospective zone - so with an exclusion of
+// one radius the next drop landed less than a radius from the last one and the two zones almost
+// completely overlapped. Requiring 3R, and stopping the walk at 0.8R, puts the new centre at least
+// 3R - 0.8R = 2.2R from the old one, which is the first value that guarantees they are DISJOINT (two
+// circles of radius R need their centres 2R apart). That is the verb's entire claim, so it should fall
+// out of the arithmetic rather than out of hoping.
+AOE_ROAM_CLEARANCE :: f32(3)
+AOE_ROAM_STOP_FRACTION :: f32(0.8)
+
+// How much walking one extra monster in the zone is worth, in world units.
+//
+// Without this the pick is "the best cluster anywhere in the scan", which meant trekking across the map
+// for a spot that caught one more - the opposite of what this verb is for, which is attack, move a
+// little, attack. At 10 units per extra monster a pack of three twenty units away loses to a pair right
+// next to you, and that is the right answer for a zone that recharges in seconds.
+AOE_ROAM_WALK_PER_CATCH :: f64(10)
+
+// How long to stand still after the press.
+//
+// THE FAILURE THIS EXISTS FOR: pressing the key and finishing immediately means the rule ends, the list
+// re-reads, and the verb starts walking to the next spot on the very next tick - about 20ms later. The
+// cast never completes, because moving cancels it. The character just runs around pressing a key that
+// does nothing, which is exactly what it looked like.
+//
+// Half a second by default. The user measured the floor at about 0.1s, and the cost of overshooting is
+// a few tenths of standing still against a zone that burns for seconds - so the default sits well clear
+// of the edge rather than as close to it as possible.
+// Cast plus recovery: the whole window during which a move command would be thrown away. They are two
+// arguments because they are two different physical things to measure - the cast has to GO OFF, and
+// then the attack animation has to END before the client accepts a new destination - and the symptom of
+// getting either wrong is identical (the character stands there attacking the same spot), so being able
+// to tune them apart is how you find which one it was.
+@(private = "file")
+aoe_roam_hold_ns :: proc(step: ^Script_Step) -> i64 {
+  cast_secs := step.action.nums[2] > 0 ? step.action.nums[2] : 0.5
+  recover_secs := step.action.nums[3] > 0 ? step.action.nums[3] : 0.3
+  return script_secs_ns(cast_secs + recover_secs)
+}
+
+@(private = "file")
+aoe_roam_life :: proc(step: ^Script_Step) -> i64 {
+  return script_secs_ns(step.action.nums[1] > 0 ? step.action.nums[1] : 7)
+}
+
+@(private = "file")
+aoe_roam_radius :: proc(step: ^Script_Step) -> f32 {
+  return step.action.nums[0] > 0 ? f32(step.action.nums[0]) : 3
+}
+
+// Choose where to drop the next zone: the uncovered candidate that would catch the MOST monsters.
+//
+// The pack count is computed here against the ZONE's radius rather than read off run.cand_dens, and the
+// difference is the whole point of the verb. cand_dens counts neighbours within density_radius(engage) -
+// tens of units, the "is this a crowded part of the map" question the walking brain asks. A ground zone
+// catches what is inside three units. A mob with four friends thirty units away is a bad cast and a good
+// cand_dens score, so using that number here would pick exactly the wrong spots.
+//
+// Density is a preference, not a requirement ("ideally one with more monsters in its range, but not
+// required"): with nothing clustered every score is 1 and this degrades to the nearest uncovered mob,
+// which is what the old hand-wired chart did with pick_nearest.
+@(private = "file")
+aoe_roam_pick :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> bool {
+  s := ctx.session
+  run := &s.script
+  if len(run.cands) == 0 {
+    return false
+  }
+  pick_context, ok := script_pick_ctx(ctx, Rung_Opts{})
+  if !ok {
+    return false
+  }
+  radius := aoe_roam_radius(step)
+  life := aoe_roam_life(step)
+  clearance := radius * AOE_ROAM_CLEARANCE
+  best, best_caught, covered, attackers := -1, 0, 0, 0
+  best_score := f64(-1e30)
+  for c, i in run.cands {
+    if tc_cand_skip(s, pick_context, run.cands[:], i, nil) {
+      continue
+    }
+    // See AOE_ROAM_IGNORE_ATTACKERS.
+    if c.aggro && AOE_ROAM_IGNORE_ATTACKERS {
+      attackers += 1
+      continue
+    }
+    if aoe_zone_covers(s, c.pos, clearance, ctx.now, life) {
+      covered += 1
+      continue // too close to a zone that is still burning - casting here would just overlap it
+    }
+    // How many monsters a zone centred on this one would cover. Counts itself, so it is always >= 1.
+    caught := 0
+    for other in run.cands {
+      if engine.dist_horizontal(c.pos, other.pos) <= radius {
+        caught += 1
+      }
+    }
+    // Catches, minus what the walk costs. See AOE_ROAM_WALK_PER_CATCH - a cluster is only worth going
+    // to if it is not far enough away to have cast twice nearby in the meantime.
+    score := f64(caught) - f64(c.d) / AOE_ROAM_WALK_PER_CATCH
+    if score > best_score {
+      best_score, best_caught, best = score, caught, i
+    }
+  }
+  if best < 0 {
+    if covered > 0 || attackers > 0 {
+      script_trace(
+        s, step.id, .Note,
+        "aoe_roam: nothing to cast at (%d too near a burning zone, %d attacking us)",
+        covered, attackers,
+      )
+    }
+    return false
+  }
+  c := run.cands[best]
+  run.pick = Script_Pick {
+    set   = true,
+    obj   = c.obj,
+    pos   = c.pos,
+    // Only call it a density pick when the zone will actually catch a GROUP - a lone monster is a
+    // nearest pick however it was scored, and the stage tally has to stay honest to be worth printing.
+    stage = best_caught > 1 ? .Density : .Nearest,
+    pack  = best_caught,
+  }
+  s.pick_stage_counts[run.pick.stage] += 1
+  return true
+}
+
+act_aoe_roam_start :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> Step_Status {
+  s := ctx.session
+  // Any monster. The named things (a midboss, a boss) are handled by a rule ABOVE this one, which is
+  // what "drop everything for it" means in a list - so the roam itself never needs a name filter.
+  script_set_cand_names(&s.script, "")
+  step.scratch.phase = int(Aoe_Roam_Phase.Scan)
+  if script_consume_batch(ctx) {
+    step.scratch.phase = int(Aoe_Roam_Phase.Pick)
+    return .Running
+  }
+  if !script_request_scan(ctx) {
+    return .Failed
+  }
+  return .Running
+}
+
+act_aoe_roam_poll :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> Step_Status {
+  s := ctx.session
+  run := &s.script
+  // STOP AS SOON AS THE TARGET IS INSIDE THE PROSPECTIVE ZONE, rather than closing to melee reach the
+  // way `kill` does. The zone is centred on the character and catches everything within its radius, so
+  // the last couple of units of walking buy nothing - and they were most of the "why is it walking so
+  // much between casts". The 0.8 is margin for a monster that is still moving; see AOE_ROAM_CLEARANCE
+  // for how it combines with the spacing rule to keep consecutive zones apart.
+  // Sidestep on, because giving up on a blocked trash mob just to pick the one behind it is how a roam
+  // turns into a stall.
+  opts := Approach_Opts {
+    stop_within = aoe_roam_radius(step) * AOE_ROAM_STOP_FRACTION,
+    sidestep    = true,
+  }
+
+  for _ in 0 ..< len(Aoe_Roam_Phase) {
+    switch Aoe_Roam_Phase(step.scratch.phase) {
+    case .Scan:
+      if script_consume_batch(ctx) {
+        step.scratch.phase = int(Aoe_Roam_Phase.Pick)
+        continue
+      }
+      if !s.scan_job.active && !script_request_scan(ctx) {
+        return .Failed
+      }
+      return .Running
+
+    case .Pick:
+      if !aoe_roam_pick(ctx, step) {
+        return .Failed // nothing worth walking to; the rule aborts and the list is re-read
+      }
+      step.scratch.phase = int(Aoe_Roam_Phase.Approach)
+      switch approach_start(ctx, step, opts) {
+      case .Done:
+        move_stop(s) // already in range - halt anyway, or the cast below is cancelled by a live walk
+        step.scratch.phase = int(Aoe_Roam_Phase.Press)
+        step.scratch.deadline = 0 // press on the very next poll
+        continue
+      case .Failed:
+        run.pick.set = false
+        return .Failed
+      case .Running:
+      }
+      return .Running
+
+    case .Approach:
+      switch approach_poll(ctx, step, opts) {
+      case .Done:
+        move_stop(s) // stand still for the cast, or the zone lands behind us
+        step.scratch.phase = int(Aoe_Roam_Phase.Press)
+        step.scratch.deadline = 0
+        continue
+      case .Failed:
+        move_stop(s)
+        return .Failed
+      case .Running:
+        return .Running
+      }
+
+    case .Press:
+      // ONE press, HELD ACROSS TICKS.
+      //
+      // THE TRAP HERE, which this verb fell into first time out: returning .Done the instant the key
+      // goes down makes the walker run this step's EXIT in the same tick, and the exit releases the key.
+      // Neuz samples its key table once a frame, so a key that goes down and up inside one instant is
+      // down on no frame at all - the cast simply never happens. It is the same bug that once made
+      // `kill` target things and walk in and never hit them. So: press, then stay Running until the
+      // client has had KEY_HOLD_NS to see it, and only then finish.
+      if !step.scratch.flag {
+        key := script_arg(ctx, step.action.strs[0])
+        if key == "" {
+          script_trace(s, step.id, .Error, "aoe_roam: no attack key configured")
+          return .Failed
+        }
+        vk, vok := vk_from_name(key)
+        if !vok {
+          script_trace(s, step.id, .Error, "aoe_roam: '%s' is not a key name", key)
+          return .Failed
+        }
+        ppos, pok := read_player_pos(s)
+        if !pok {
+          return .Running
+        }
+        if !key_hold(s, vk) {
+          return .Running // the key could not be posted; try again next tick
+        }
+        step.scratch.vk = vk
+        step.scratch.deadline = ctx.now
+        step.scratch.flag = true
+        last := len(s.aoe_zones) > 0 ? engine.dist_horizontal(s.aoe_zones[len(s.aoe_zones) - 1].pos, ppos) : -1
+        aoe_zone_record(s, ppos, ctx.now, aoe_roam_life(step))
+        // The gap from the previous drop IS the verb's claim. Tracing it is how "do these overlap" gets
+        // answered by reading, rather than by watching and guessing.
+        if last < 0 {
+          script_trace(s, step.id, .Note, "aoe_roam: zone 1, %s (catches %d)", key, run.pick.pack)
+        } else {
+          script_trace(s, step.id, .Note, "aoe_roam: zone %d, %.1fu from the last (catches %d)", len(s.aoe_zones), last, run.pick.pack)
+        }
+        return .Running
+      }
+      // Let go once the client has had time to sample the key down...
+      if step.scratch.vk != 0 && ctx.now - step.scratch.deadline >= KEY_HOLD_NS {
+        verb_press_release(ctx, step)
+      }
+      // ...but DO NOT FINISH YET. Finishing hands the list back, and the next thing it does is start
+      // walking to the following spot - which cancels the cast before it goes off. Standing still here
+      // is the whole difference between a zone appearing and a character jogging around pressing a key
+      // that does nothing. And the wait has to outlast the attack ANIMATION as well as the cast, because
+      // a destination written while the animation is playing is thrown away - which looks the same from
+      // outside as never having moved, and then the next cycle casts at the same spot again. See
+      // aoe_roam_hold_ns.
+      if ctx.now - step.scratch.deadline < aoe_roam_hold_ns(step) {
+        return .Running
+      }
+      verb_press_release(ctx, step) // no-op unless cast is shorter than the hold
+      run.pick.set = false
+      return .Done
+    }
+  }
+  return .Running
+}
+
+act_aoe_roam_exit :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) {
+  if Aoe_Roam_Phase(step.scratch.phase) == .Approach {
+    move_stop(ctx.session)
+  }
+  verb_press_release(ctx, step)
+}
+
+// --- pull: drag a group onto us with one targeted splash -------------------------------------------
+//
+// THE COLLECT HALF OF AN AOE FARM, and the reason none of the other three verbs is it. `kill` commits
+// to one monster and fights it. `aoe` stands still and presses. `aoe_roam` drops a zone on the GROUND
+// centred on the character and never selects anything. This one SELECTS a monster and casts a splash
+// AT it, because the skill it exists for is target-centred - so the interesting question is which
+// monster has the most friends inside the splash radius, and the answer has to be measured around the
+// TARGET rather than around us.
+//
+// It finishes after every cast, like `aoe_roam` and for the same reason: a rule above it gets its turn
+// between pulls. And it fails when there is nothing left worth pulling, which is what a rule list reads
+// as "the collecting is done" - see the seeded `aoefarm` behaviour.
+//
+// WHAT IT DOES NOT DO: kill anything. A pull is one cast to make a group angry; the killing is the
+// clear phase, which is `aoe` standing still. Trying to do both in one verb is how you get a character
+// that walks away from a pile it just built.
+
+Pull_Phase :: enum {
+  Scan,
+  Pick,
+  Approach,
+  Lock,
+  Press,
+}
+
+@(rodata)
+PARAMS_PULL := [?]Param_Spec {
+  {
+    name = "key", kind = .Key, title = "Splash key",
+    help = "The targeted area skill to pull a GROUP with, such as F1. Cast at the monster with the most idle neighbours around it.",
+  },
+  {
+    name = "single_key", kind = .Key, optional = true, title = "Single-target key",
+    help = "A faster skill for a monster standing entirely alone, where the splash would buy nothing. Leave empty to always use the splash key.",
+  },
+  {
+    name = "radius", kind = .Num, optional = true, def = 6, unit = "u", title = "Splash radius", max_value = 100,
+    help = "How far the splash reaches AROUND THE TARGET, in world units. This is what decides which monster is worth casting at - and what counts as 'alone' for the single-target key.",
+  },
+  {
+    name = "cast_range", kind = .Num, optional = true, def = 0, unit = "u", title = "Cast from", max_value = 200,
+    help = "How close to get before casting, in world units. 0 uses the configured attack range. This is deliberately NOT melee reach: walking into the middle of a group you are about to anger is the opposite of what a pull wants.",
+  },
+  {
+    name = "cast", kind = .Duration, optional = true, def = 0.5, title = "Stand still after", max_value = 10,
+    help = "How long to hold still after the press so the cast actually goes off. Walking away too early cancels it and nothing is cast at all - raise this if monsters are not turning to chase you.",
+  },
+  {
+    name = "recover", kind = .Duration, optional = true, def = 0.3, title = "Then wait before moving", max_value = 10,
+    help = "Extra wait after the cast before the next walk is issued. The attack animation eats a move command sent during it, which looks like standing still and casting at the same spot again - raise this if that happens.",
+  },
+}
+
+// How long a pulled clump stays off the candidate list, in nanoseconds.
+//
+// THE LAG THIS EXISTS FOR: a pull makes monsters angry via the SERVER, and we only learn about it when
+// the server mirrors the new m_idDest back into each mover. Until that lands they still read as idle,
+// so the very next tick would score the same clump highest and cast at it again. Aggro is the real
+// memory - this only covers the second or two before it becomes visible.
+PULL_MEMORY_NS :: i64(3_000_000_000)
+
+// How much walking one extra monster in the splash is worth, in world units.
+//
+// Same value and the same argument as AOE_ROAM_WALK_PER_CATCH: a pack of three twenty units away loses
+// to a pair right next to you. It matters more here, because the monsters already pulled are chasing
+// the character and will DE-AGGRO if it drags them too far from where they were collected. Keeping each
+// pull short is what keeps the pile together, so this is a leash as much as it is a preference.
+PULL_WALK_PER_CATCH :: f64(10)
+
+@(private = "file")
+pull_radius :: proc(step: ^Script_Step) -> f32 {
+  return step.action.nums[0] > 0 ? f32(step.action.nums[0]) : 6
+}
+
+@(private = "file")
+pull_cast_range :: proc(session: ^Session, step: ^Script_Step) -> f32 {
+  if step.action.nums[1] > 0 {
+    return f32(step.action.nums[1])
+  }
+  _, engage := pick_ranges(session)
+  return engage
+}
+
+// Cast plus recovery: the whole window during which a move command would be thrown away. Two arguments
+// rather than one for the reason written out at aoe_roam_hold_ns - they are two things to measure and
+// the symptom of getting either wrong is identical.
+@(private = "file")
+pull_hold_ns :: proc(step: ^Script_Step) -> i64 {
+  cast_secs := step.action.nums[2] > 0 ? step.action.nums[2] : 0.5
+  recover_secs := step.action.nums[3] > 0 ? step.action.nums[3] : 0.3
+  return script_secs_ns(cast_secs + recover_secs)
+}
+
+// Choose what to cast at: the eligible, NOT-yet-angry monster whose splash would catch the most other
+// not-yet-angry monsters, discounted by how far we would have to walk.
+//
+// PURE, and separated from the session for exactly that reason - this is the only new arithmetic in the
+// verb and it is the half that cannot be checked by watching. <skipped> is the caller's tc_cand_skip
+// verdict per candidate, so fence, blacklist, reach and cooldown stay in one place. See
+// pull_best_selftest.
+//
+// THREE THINGS THE SCORE DELIBERATELY DOES:
+//
+//   - IT COUNTS ONLY IDLE NEIGHBOURS. A monster already chasing us does not need pulling, so a clump of
+//     five that are all on us already scores 1, not 5, and loses to a genuine pair. Counting everything
+//     would send the character back to a group it had finished collecting.
+//   - IT NEVER RETURNS AN ANGRY MONSTER. Same reason, stated as the definition rather than as a
+//     preference: pulling what is already coming for you is a wasted cast.
+//   - IT MEASURES AROUND THE CANDIDATE, not around the player. cand_dens counts within
+//     density_radius(engage), tens of units - the "is this a crowded part of the map" question. A splash
+//     catches what is within six. Scoring on the former would pick exactly the wrong monsters.
+pull_best :: proc(
+  cands: []TC_Cand,
+  skipped: []bool,
+  zones: []Aoe_Zone,
+  radius: f32,
+  now: i64,
+) -> (
+  idx: int,
+  catches: int,
+  covered: int,
+  attackers: int,
+) {
+  idx, catches = -1, 0
+  best_score := f64(-1e30)
+  for c, i in cands {
+    if i < len(skipped) && skipped[i] {
+      continue
+    }
+    if c.aggro {
+      attackers += 1
+      continue
+    }
+    // Cast at this clump recently? The server has not told us it is angry yet - see PULL_MEMORY_NS.
+    //
+    // ONE RADIUS, NOT THE ROAM'S THREE, and the difference is the whole geometry. aoe_roam's zone is
+    // centred on the CHARACTER after a walk that closes on the monster, so its recorded point is not
+    // where the next zone would land and it needs 3R of clearance to keep circles disjoint. A pull is
+    // centred on the TARGET, whose position is exactly what was recorded, so one radius already means
+    // "inside the splash that just went off".
+    hit := false
+    for z in zones {
+      if now - z.t < PULL_MEMORY_NS && engine.dist_horizontal(z.pos, c.pos) <= radius {
+        hit = true
+        break
+      }
+    }
+    if hit {
+      covered += 1
+      continue
+    }
+    // How many idle monsters a splash centred on this one would catch. Counts itself, so it is >= 1.
+    caught := 0
+    for other in cands {
+      if !other.aggro && engine.dist_horizontal(c.pos, other.pos) <= radius {
+        caught += 1
+      }
+    }
+    score := f64(caught) - f64(c.d) / PULL_WALK_PER_CATCH
+    if score > best_score {
+      best_score, catches, idx = score, caught, i
+    }
+  }
+  if idx < 0 {
+    catches = 0
+  }
+  return
+}
+
+// The four claims pull_best makes, each against a hand-built field with the player at the origin.
+//
+// This is the only part of the verb that is arithmetic rather than sequencing, and it is the part that
+// cannot be checked by watching: "it pulled the wrong group" and "it pulled the right group and the
+// server was slow" look identical from a chair. Every case is built so exactly one answer is correct.
+pull_best_selftest :: proc() {
+  fmt.println("  --- pull: which group to drag over ---")
+  fails := 0
+  RADIUS :: f32(6)
+  // A FIXED clock, not time.now(). Nothing here measures elapsed time - the zone cases only need two
+  // stamps a known distance apart - and a suite that reads the wall clock is a suite that can go flaky
+  // on a slow machine. Same discipline as the rule-list fixtures.
+  now :: i64(1_000_000_000_000)
+
+  check :: proc(fails: ^int, label: string, got, want: int) {
+    if got != want {
+      fmt.eprintfln("  FAIL: %s - got %d, want %d", label, got, want)
+      fails^ += 1
+    }
+  }
+
+  // A lone monster on one side, and a trio on the other that all sit inside one splash of each other.
+  // Lone scores 1 - 8/10 = 0.2; the nearest trio member scores 3 - 10/10 = 2.0, the others 1.98 and 1.8.
+  // So the trio wins and its NEAREST member is the answer, uniquely.
+  //
+  // The 18 units between the lone one and the trio is load-bearing, and getting it wrong is what this
+  // fixture caught first time out: at 5 units apart the "lone" monster was inside the trio's splash, so
+  // the count was 4 rather than 3 and one zone covered the entire field. A fixture for a radius test has
+  // to put its groups more than one radius apart or it is not testing groups at all.
+  field := [?]TC_Cand {
+    {obj = 0x100, pos = {-8, 0, 0}, d = 8},
+    {obj = 0x101, pos = {10, 0, 0}, d = 10},
+    {obj = 0x102, pos = {12, 0, 0}, d = 12},
+    {obj = 0x103, pos = {10, 0, 2}, d = 10.198},
+  }
+  LONE :: 0
+  TRIO_NEAR :: 1
+
+  cands := field
+  idx, catches, _, _ := pull_best(cands[:], nil, nil, RADIUS, now)
+  check(&fails, "the densest group is not the one picked", idx, TRIO_NEAR)
+  check(&fails, "the splash catch count is wrong", catches, 3)
+
+  // AN ANGRY MONSTER IS NEVER A PULL TARGET - it is already coming, so a cast at it is wasted. With
+  // nothing else on the field the honest answer is "nothing to pull", not "the least bad of these".
+  //
+  // A FIELD OF NOTHING BUT ATTACKERS, deliberately, because the softer version of this case proves
+  // nothing: with a lone idle monster to fall back on the ladder picks it whether or not attackers are
+  // excluded, so the assertion passes with the rule deleted. This one cannot.
+  all_angry := [?]TC_Cand {
+    {obj = 0x110, pos = {2, 0, 0}, d = 2, aggro = true},
+    {obj = 0x111, pos = {3, 0, 0}, d = 3, aggro = true},
+    {obj = 0x112, pos = {2, 0, 1}, d = 2.236, aggro = true},
+  }
+  idxA, catchesA, _, attackersA := pull_best(all_angry[:], nil, nil, RADIUS, now)
+  check(&fails, "an angry monster was picked as a pull target", idxA, -1)
+  check(&fails, "a refused field still reported a catch count", catchesA, 0)
+  check(&fails, "the attacker tally is wrong", attackersA, 3)
+
+  // ...AND THEY DO NOT COUNT AS CATCHES. A straggler standing in the middle of the pile you already
+  // pulled looks like a wonderful splash target and is worth exactly one monster - everything around it
+  // is a job already done. Getting this wrong sends the character back to the pile it just left.
+  //
+  // The lone one further out (1 catch, closer) has to beat the straggler (also 1 catch, further), and
+  // would lose badly to it if the three attackers were counted.
+  pile := [?]TC_Cand {
+    {obj = 0x120, pos = {-8, 0, 0}, d = 8},
+    {obj = 0x121, pos = {10, 0, 0}, d = 10}, // the straggler, ringed by monsters already on us
+    {obj = 0x122, pos = {11, 0, 0}, d = 11, aggro = true},
+    {obj = 0x123, pos = {10, 0, 1}, d = 10.05, aggro = true},
+    {obj = 0x124, pos = {12, 0, 0}, d = 12, aggro = true},
+  }
+  idx2, catches2, _, attackers := pull_best(pile[:], nil, nil, RADIUS, now)
+  check(&fails, "a straggler in an already-pulled pile outscored a free monster", idx2, 0)
+  check(&fails, "angry neighbours were counted as catchable", catches2, 1)
+  check(&fails, "the attacker tally is wrong with a mixed field", attackers, 3)
+
+  // A CLUMP WE JUST CAST AT IS OFF THE LIST until the server tells us it is angry - see PULL_MEMORY_NS.
+  // The zone is recorded at the TARGET, so one radius already means "inside the splash that went off".
+  cands = field
+  zones := [?]Aoe_Zone{{pos = {10, 0, 0}, t = now}}
+  idx3, _, covered, _ := pull_best(cands[:], nil, zones[:], RADIUS, now)
+  check(&fails, "a clump that was just pulled got pulled again", idx3, LONE)
+  check(&fails, "the just-pulled tally is wrong", covered, 3)
+
+  // ...and only until it expires, or the character would refuse to re-pull ground it worked minutes ago.
+  stale := [?]Aoe_Zone{{pos = {10, 0, 0}, t = now - 2 * PULL_MEMORY_NS}}
+  idx4, _, covered4, _ := pull_best(cands[:], nil, stale[:], RADIUS, now)
+  check(&fails, "an expired pull was still blocking the ground", idx4, TRIO_NEAR)
+  check(&fails, "an expired pull was counted as covering", covered4, 0)
+
+  // THE CALLER'S SKIP VERDICT IS HONOURED - this is fence, blacklist, reach and cooldown arriving as one
+  // flag, so if it were ignored the verb would walk at monsters the picker had already refused.
+  cands = field
+  skipped := [?]bool{false, true, true, true}
+  idx5, _, _, _ := pull_best(cands[:], skipped[:], nil, RADIUS, now)
+  check(&fails, "a candidate the picker refused was pulled anyway", idx5, LONE)
+
+  // WALKING COSTS. A pair at your feet beats a trio across the field: every step away drags the pile
+  // already chasing you, and monsters de-aggro once pulled too far from where they were collected.
+  far := [?]TC_Cand {
+    {obj = 0x200, pos = {2, 0, 0}, d = 2},
+    {obj = 0x201, pos = {2, 0, 2}, d = 2.828},
+    {obj = 0x202, pos = {40, 0, 0}, d = 40},
+    {obj = 0x203, pos = {42, 0, 0}, d = 42},
+    {obj = 0x204, pos = {40, 0, 2}, d = 40.05},
+  }
+  idx6, catches6, _, _ := pull_best(far[:], nil, nil, RADIUS, now)
+  check(&fails, "it trekked across the field for one extra monster", idx6, 0)
+  check(&fails, "the near pair's catch count is wrong", catches6, 2)
+
+  if fails == 0 {
+    fmt.println("  PASS: the densest idle group wins, angry monsters are neither picked nor counted, a just-pulled clump is skipped until it expires, the picker's refusals are honoured, and a near pair beats a far trio")
+  }
+}
+
+@(private = "file")
+pull_pick :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> bool {
+  s := ctx.session
+  run := &s.script
+  if len(run.cands) == 0 {
+    return false
+  }
+  pick_context, ok := script_pick_ctx(ctx, Rung_Opts{})
+  if !ok {
+    return false
+  }
+  skipped := make([]bool, len(run.cands), context.temp_allocator)
+  for i in 0 ..< len(run.cands) {
+    skipped[i] = tc_cand_skip(s, pick_context, run.cands[:], i, nil)
+  }
+  idx, catches, covered, attackers := pull_best(run.cands[:], skipped, s.aoe_zones[:], pull_radius(step), ctx.now)
+  if idx < 0 {
+    // WHY there was nothing, in one sentence. The picker's own reasons plus the two this verb adds -
+    // without them "it stopped collecting" has no evidence behind it, and the user runs this, not me.
+    census := tc_skip_census(s, pick_context, run.cands[:], nil)
+    why := tc_skip_census_text(census)
+    script_trace(
+      s, step.id, .Note,
+      "pull: %d candidates, none worth pulling (%d already on me, %d just pulled%s%s)",
+      len(run.cands), attackers, covered, why != "" ? ", " : "", why,
+    )
+    return false
+  }
+  c := run.cands[idx]
+  run.pick = Script_Pick {
+    set   = true,
+    obj   = c.obj,
+    pos   = c.pos,
+    // Only a GROUP is a density pick. A lone monster is a nearest pick however it was scored, and the
+    // per-rung tally on `script` has to stay honest to be worth printing.
+    stage = catches > 1 ? .Density : .Nearest,
+    pack  = catches,
+  }
+  s.pick_stage_counts[run.pick.stage] += 1
+  return true
+}
+
+act_pull_start :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> Step_Status {
+  s := ctx.session
+  // Any monster. Naming one is a rule ABOVE this, which is what "deal with that first" means in a list.
+  script_set_cand_names(&s.script, "")
+  step.scratch.phase = int(Pull_Phase.Scan)
+  if script_consume_batch(ctx) {
+    step.scratch.phase = int(Pull_Phase.Pick)
+    return .Running
+  }
+  if !script_request_scan(ctx) {
+    return .Failed
+  }
+  return .Running
+}
+
+act_pull_poll :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> Step_Status {
+  s := ctx.session
+  run := &s.script
+  // STOP AT CAST RANGE. `kill` closes to melee because it is going to hit the thing; a pull only has to
+  // be able to cast, and every extra step is walking INTO a group it is about to anger. Sidestep on,
+  // because giving up on a blocked clump just to pick a worse one is how collecting turns into a stall.
+  opts := Approach_Opts {
+    stop_within = pull_cast_range(s, step),
+    sidestep    = true,
+  }
+
+  for _ in 0 ..< len(Pull_Phase) {
+    switch Pull_Phase(step.scratch.phase) {
+    case .Scan:
+      if script_consume_batch(ctx) {
+        step.scratch.phase = int(Pull_Phase.Pick)
+        continue
+      }
+      if !s.scan_job.active && !script_request_scan(ctx) {
+        return .Failed
+      }
+      return .Running
+
+    case .Pick:
+      if !pull_pick(ctx, step) {
+        return .Failed // nothing left to collect; the rule aborts and the list is re-read
+      }
+      step.scratch.phase = int(Pull_Phase.Approach)
+      switch approach_start(ctx, step, opts) {
+      case .Done:
+        move_stop(s) // already in range - halt anyway, or the cast below is cancelled by a live walk
+        step.scratch.phase = int(Pull_Phase.Lock)
+        continue
+      case .Failed:
+        run.pick.set = false
+        return .Failed
+      case .Running:
+      }
+      return .Running
+
+    case .Approach:
+      switch approach_poll(ctx, step, opts) {
+      case .Done:
+        move_stop(s) // stand still for the cast
+        step.scratch.phase = int(Pull_Phase.Lock)
+        continue
+      case .Failed:
+        move_stop(s)
+        return .Failed
+      case .Running:
+        return .Running
+      }
+
+    case .Lock:
+      // THE SPLASH LANDS ON THE TARGET, so unlike aoe_roam this verb has to actually select it - and
+      // after the walk rather than before, because the pick came off a batch that may be a second old
+      // and the monster can have wandered, been dragged behind cover, or left the fence since.
+      tpos, tok := tc_precompute_still_valid(s, run.pick.obj, run.pick.pos)
+      if !tok || !auto_commit_pick(s, run.pick.obj, tpos, run.pick.stage, run.pick.pack) {
+        run.pick.set = false
+        step.scratch.phase = int(Pull_Phase.Scan) // it went away under us - look again
+        return .Running
+      }
+      run.pick.pos = tpos
+      auto_avoid_clear(s) // one-shot steer hint, consumed by a pick that stuck
+      step.scratch.phase = int(Pull_Phase.Press)
+      step.scratch.deadline = 0 // press on the very next poll
+      continue
+
+    case .Press:
+      // ONE press, HELD ACROSS TICKS, then stand still. Both halves are load-bearing and both have bitten
+      // every verb in this file at least once: a key that goes down and up inside one instant is down on
+      // no frame at all (Neuz samples its key table once a frame), and finishing the moment it is down
+      // hands the list back so the next walk starts ~20ms later and cancels the cast. See pull_hold_ns.
+      if !step.scratch.flag {
+        // THE GROUP DECIDES THE SKILL. A splash at a monster standing entirely alone buys nothing over
+        // the faster single-target one, and collecting a big spawn is mostly single stragglers.
+        raw := step.action.strs[0]
+        if run.pick.pack <= 1 && script_arg(ctx, step.action.strs[1]) != "" {
+          raw = step.action.strs[1]
+        }
+        key := script_arg(ctx, raw)
+        if key == "" {
+          script_trace(s, step.id, .Error, "pull: no splash key configured")
+          return .Failed
+        }
+        vk, vok := vk_from_name(key)
+        if !vok {
+          script_trace(s, step.id, .Error, "pull: '%s' is not a key name", key)
+          return .Failed
+        }
+        if !key_hold(s, vk) {
+          return .Running // the key could not be posted; try again next tick
+        }
+        step.scratch.vk = vk
+        step.scratch.deadline = ctx.now
+        step.scratch.flag = true
+        // Remember the TARGET's position, not ours - see the geometry note in pull_best. The radar draws
+        // session.aoe_zones as fading rings, so this doubles as a live picture of what has been pulled.
+        aoe_zone_record(s, run.pick.pos, ctx.now, PULL_MEMORY_NS)
+        name, _ := read_mover_name(s, run.pick.obj)
+        script_trace(s, step.id, .Note, "pull: %s on '%s' (catches %d idle)", key, name, run.pick.pack)
+        return .Running
+      }
+      // Let go once the client has had time to sample the key down...
+      if step.scratch.vk != 0 && ctx.now - step.scratch.deadline >= KEY_HOLD_NS {
+        verb_press_release(ctx, step)
+      }
+      // ...but DO NOT FINISH YET. See pull_hold_ns.
+      if ctx.now - step.scratch.deadline < pull_hold_ns(step) {
+        return .Running
+      }
+      verb_press_release(ctx, step) // no-op unless cast is shorter than the hold
+      run.pick.set = false
+      return .Done
+    }
+  }
+  return .Running
+}
+
+act_pull_exit :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) {
+  if Pull_Phase(step.scratch.phase) == .Approach {
+    move_stop(ctx.session)
+  }
   verb_press_release(ctx, step)
 }
 
@@ -2574,6 +4063,25 @@ avail_attached :: proc(session: ^Session) -> (bool, string) {
   return true, ""
 }
 
+// Everything a replay needs before it may touch the client's UI. `wndpress on` is in here rather than
+// left to fail at the first press because it is a DELIBERATE opt-in, not a missing pin: a chart that
+// needs it should say so when it is checked, not stop halfway through an NPC dialog.
+avail_npc_run :: proc(session: ^Session) -> (bool, string) {
+  if ok, why := avail_attached(session); !ok {
+    return false, why
+  }
+  if session.layout.wndroot_rva == 0 || session.layout.wnd_notify_slot == 0 {
+    return false, "needs the window tree - run 'findwnd' (or 'setup <name>')"
+  }
+  if session.layout.wnd_frame_slot == 0 {
+    return false, "needs a per-frame vtable slot - run 'wndprobe' once"
+  }
+  if !session.wnd_press_on {
+    return false, "driving the client's UI is off - 'wndpress on'"
+  }
+  return true, ""
+}
+
 avail_moveto :: proc(session: ^Session) -> (bool, string) {
   if ok, why := avail_attached(session); !ok {
     return false, why
@@ -2629,6 +4137,19 @@ avail_aggro :: proc(session: ^Session) -> (bool, string) {
   }
   if session.layout.objid_off == 0 || session.layout.iddest_off == 0 {
     return false, "needs objid_off/iddest_off - run 'setup <name>' (findsettarget)"
+  }
+  return true, ""
+}
+
+// READING the window tree, which is a strictly smaller ask than driving it: `wndpress on` and the
+// per-frame slot are what a PRESS needs (avail_npc_run), and a condition presses nothing. So a chart
+// that only watches for a dialog runs with the UI opt-in still off.
+avail_window_tree :: proc(session: ^Session) -> (bool, string) {
+  if ok, why := avail_attached(session); !ok {
+    return false, why
+  }
+  if session.layout.wndroot_rva == 0 {
+    return false, "needs the window tree - run 'findwnd' (or 'setup <name>')"
   }
   return true, ""
 }
@@ -2704,14 +4225,19 @@ act_walk_poll :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> Step_Statu
     return .Running
   }
   if ctx.now - step.scratch.progress_at >= STUCK_NS {
-    // Give up on this leg but let the script continue, and post Stuck so `on stuck -> ...` and
-    // `sense` can see it. Same judgement sweep_tick makes about a jammed hop: whatever is in the way
-    // is usually transient (a mob body, another player), and hard-failing the whole run over one
-    // blocked leg would kill a long patrol for a temporary obstacle.
+    // Give up on this leg, and say so as a FAILURE. It used to report Done - "moving on" - which meant
+    // a step sequence `1. walk to the spot  2. press f2` pressed f2 having never arrived, and nothing
+    // downstream could tell the two apart. A failed step aborts its rule and the list re-reads from the
+    // top, which is the right shape: whatever comes after a walk is written on the assumption that the
+    // walk happened.
+    //
+    // `patrol` does NOT come through here. A route leg has somewhere specific to be and a recovery
+    // ladder to get there - see act_patrol_poll, which is where the interesting version of this lives.
     behaviour_raise(ctx.session, .Stuck, Behaviour_Signal{at = ctx.now, num = f64(d)})
-    fmt.printf("\n[script] walk_to: no progress for %.0fs, %.0f units short - moving on.\n", f64(STUCK_NS) / 1e9, d)
+    fmt.printf("\n[script] walk_to: no progress for %.0fs, %.0f units short - giving up on this leg.\n", f64(STUCK_NS) / 1e9, d)
     fmt.print("memscan> ")
-    return .Done
+    script_trace(ctx.session, step.id, .Warn, "walk_to: no progress for %.0fs, %.0f units short", f64(STUCK_NS) / 1e9, d)
+    return .Failed
   }
   return .Running
 }
@@ -2841,8 +4367,11 @@ act_sweep_start :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> Step_Sta
   if !sweep_arm(s, &wip) {
     return .Failed // too short, or blocked right at the start (sweep_arm printed why)
   }
-  // A painted lane is walked by sweep_tick, which only runs inside auto_tick - so sweeping means
-  // handing steering to the auto-brain, exactly like `farm`.
+  // Hand steering to the auto-brain, exactly like `farm`. NOTE this predates the rule-list cutover, when
+  // `auto` was a tick function and turning it on from a block was coherent. `auto` is a BEHAVIOUR now, so
+  // this line starts a second one and rules_begin replaces the run that contains this very step. Left as
+  // it is rather than half-fixed here: `farm` has the identical problem and the two want one answer.
+  // A lane painted on the radar does not come through here - see the `lane_painted` condition.
   if !s.auto_on {
     if s.exec_line != nil {
       s.exec_line(&s.eng, "auto")
@@ -2913,6 +4442,105 @@ act_run_cmd_start :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> Step_S
   return .Done
 }
 
+// --- npc_run ------------------------------------------------------------------------------------
+//
+// The one block that replays a RECORDING rather than doing a fixed thing. What happens lives in the
+// .npc file (interaction.odin); this is only the part that drives it.
+//
+// WHY IT POLLS RATHER THAN LOOPING INSIDE start. An interaction is seconds long - most of it is spent
+// waiting on server round trips - and a chart sitting inside one could not be interrupted by anything
+// above it. A step per tick means the rule list keeps arbitrating throughout, so a monster attacking
+// mid-dialog still wins. scratch.phase is the cursor into the interaction and scratch.deadline is the
+// current wait's clock; both survive suspension (Rule_Frame.entered), which is what makes a preempted
+// npc_run RESUME its dialog rather than start it again from the top.
+act_npc_run_start :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> Step_Status {
+  name := script_arg(ctx, step.action.strs[0])
+  if name == "" {
+    return .Failed
+  }
+  interaction, ok := interaction_cached(ctx.session, name)
+  if !ok {
+    return .Failed
+  }
+  step.scratch.phase = 0
+  step.scratch.deadline = 0
+  // An empty recording is not a failure - it is a recording of nothing, and the chart carries on.
+  if len(interaction.steps) == 0 {
+    return .Done
+  }
+  return .Running
+}
+
+// Both of these walk the whole window tree, which allocates a few hundred nodes with their titles and
+// child arrays - and poll does it on every 20ms tick for as long as a wait lasts. That is safe without
+// anything special here ONLY because behaviour_tick already points context.temp_allocator at the
+// machine's own arena and resets it once per tick (behaviour.odin). Do NOT call behaviour_scratch again
+// from inside a block: it free_alls, and mid-tick that would pull the arena out from under the sense
+// pass and the rule walker.
+act_npc_run_poll :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> Step_Status {
+  interaction, ok := interaction_cached(ctx.session, script_arg(ctx, step.action.strs[0]))
+  if !ok {
+    return .Failed
+  }
+  if step.scratch.phase >= len(interaction.steps) {
+    return .Done
+  }
+  current := interaction.steps[step.scratch.phase]
+
+  advance :: proc(step: ^Script_Step) -> Step_Status {
+    step.scratch.phase += 1
+    step.scratch.deadline = 0
+    return .Running
+  }
+
+  switch current.kind {
+  case .Wait_Window:
+    // The deadline is armed on the FIRST tick that reaches this wait, not when the block started, so
+    // an interaction with six waits gives each of them the full timeout.
+    timeout := step.action.nums[0] > 0 ? step.action.nums[0] : INTERACTION_WAIT_DEFAULT
+    if step.scratch.deadline == 0 {
+      step.scratch.deadline = ctx.now + script_secs_ns(timeout)
+    }
+    if interaction_wait_satisfied(ctx.session, current) {
+      return advance(step)
+    }
+    if ctx.now >= step.scratch.deadline {
+      script_trace(
+        ctx.session,
+        step.id,
+        .Note,
+        "npc_run: '%s' never %s - the step before it did not do what it did when this was recorded",
+        current.scope,
+        INTERACTION_WAIT_NAMES[current.wait],
+      )
+      return .Failed
+    }
+    return .Running
+  case .Wait_Time:
+    if step.scratch.deadline == 0 {
+      step.scratch.deadline = ctx.now + script_secs_ns(current.seconds)
+    }
+    if ctx.now < step.scratch.deadline {
+      return .Running
+    }
+    return advance(step)
+  case .Menu, .Press, .Select, .Check, .Close:
+    if !interaction_step_run(ctx.session, interaction, current, false) {
+      return .Failed
+    }
+    return advance(step)
+  }
+  return .Failed
+}
+
+// Nothing to undo in the client - a dialog left open by an aborted interaction cannot be closed
+// reliably, and pressing something to close it would be a guess. This only resets the cursor, so a
+// step that is entered again starts the interaction from the top rather than mid-dialog.
+act_npc_run_exit :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) {
+  step.scratch.phase = 0
+  step.scratch.deadline = 0
+}
+
 // --- event implementations (Stage 2) ------------------------------------------------------------------
 
 ev_kills_arm :: proc(ctx: ^Behaviour_Context, ev: Script_Event, st: ^Event_State) {
@@ -2981,6 +4609,33 @@ ev_focus_lost :: proc(ctx: ^Behaviour_Context, ev: Script_Event, st: ^Event_Stat
 
 ev_stuck :: proc(ctx: ^Behaviour_Context, ev: Script_Event, st: ^Event_State) -> bool {
   return engine.board_has(ctx.board, Behaviour_Event.Stuck)
+}
+
+// THE HAND-OPERATED TRIGGER: is a key on your own keyboard down right now? Every other condition asks
+// the game something; this one asks you, which is what lets a behaviour sit there fully armed and do
+// the thing only when you say so - a panic rule, a "buff me now" rule, a rule you are still testing.
+//
+// It reads the PHYSICAL key state (GetAsyncKeyState, the same read the hotkey watcher uses), so:
+//   - it is true whichever window has focus, including none of ours;
+//   - it needs no attach, so it works offline, in the editor, exactly as it will live;
+//   - the game sees the same keystroke. There is no swallowing it - pick a key the game does not use.
+//
+// LEVEL, NOT AN EDGE. It answers "the key is down", and the rule's own once/while flag turns that into
+// either meaning: `once` fires one time per press and re-arms when you let go (Condition_State.latched
+// against a condition that has genuinely gone false), which is what "when I press F8" means; `while`
+// runs for precisely as long as you hold it, which is what a hold-to-do-this rule wants. An event that
+// reported only the down EDGE would make the second impossible - a `while` rule on it would be cut off
+// one tick after it started - and it would buy nothing for the first, because the latch is already
+// exactly that.
+//
+// Sampled on the 20ms watcher tick, so a tap shorter than that can slip past. Not a real limit for a
+// key a human presses, but it is the first thing to suspect if a trigger seems to miss.
+ev_key_pressed :: proc(ctx: ^Behaviour_Context, ev: Script_Event, st: ^Event_State) -> bool {
+  vk, ok := vk_from_name(script_arg(ctx, ev.strs[0]))
+  if !ok {
+    return false // the linter names an unparseable key; at run time it is simply never pressed
+  }
+  return engine.hotkey_key_down(vk)
 }
 
 // Read directly rather than off the sense board: a ladder chart asks this between two steps of the
@@ -3095,7 +4750,23 @@ script_gather_movers :: proc(ctx: ^Behaviour_Context, radius: f32, filter: []str
   cache := make(map[uintptr]Radar_Name_Entry, 16, context.temp_allocator)
   r := clamp(radius, 1, EV_MOVER_RADIUS_MAX)
   radar_gather_movers(s, world, player, propbase, player_ai, ppos[0], ppos[2], r, &blips, filter, &cache, ctx.now)
-  return blips[:]
+  if len(filter) == 0 {
+    return blips[:]
+  }
+  // ACTUALLY APPLY THE FILTER. radar_gather_movers does not: it keeps every mover and only marks
+  // whether the name matched, because its first caller was the RADAR, which dims a non-match rather
+  // than dropping it. A script asking "is one of THESE nearby" means the question literally, and a
+  // caller that forgot to check the mark got "is ANY monster nearby" with no hint that it had - which
+  // is exactly what happened to mob_in_range, so every named behaviour fired its boss rule on trash.
+  // Filtering here rather than at each call site means the next block to use this cannot repeat it.
+  kept := make([dynamic]Radar_Blip, 0, len(blips), context.temp_allocator)
+  for b in blips {
+    if (b.kind == .Monster || b.kind == .Unclassified) && !b.name_match {
+      continue
+    }
+    append(&kept, b)
+  }
+  return kept[:]
 }
 
 // Throttle gate: these cost a real enumeration, so they answer from the last result between polls.
@@ -3118,10 +4789,22 @@ ev_mob_in_range :: proc(ctx: ^Behaviour_Context, ev: Script_Event, st: ^Event_St
   names := parse_target_names(script_arg(ctx, ev.strs[0]))
   hit := false
   for b in script_gather_movers(ctx, radius, names[:]) {
-    if b.kind == .Monster || b.kind == .Unclassified {
-      hit = true
-      break
+    if b.kind != .Monster && b.kind != .Unclassified {
+      continue
     }
+    // The name filter is applied by script_gather_movers itself - see the note there for why it has to
+    // be, and what it cost when it was not.
+    // AGREE WITH THE PICKER about what it has given up on. This condition is almost always the WHEN of
+    // a `kill` rule, so answering "yes" about a monster the picker will refuse means the rule wins the
+    // list and then fails, every tick, forever - and everything below it (patrol, most of all) never
+    // runs again. See tc_obj_given_up_on, including why the recent-pick cooldown is NOT part of this.
+    // The reach gate is not consulted either: a WHEN is asked at tick rate and a raycast per candidate
+    // is not affordable, so RULE_ABORT_BACKOFF_NS is what covers the unreachable case.
+    if tc_obj_given_up_on(ctx.session.auto_blocked[:], b.obj, ctx.now) {
+      continue
+    }
+    hit = true
+    break
   }
   st.base_i64 = hit ? 1 : 0
   return hit
@@ -3176,28 +4859,70 @@ ev_player_named_near :: proc(ctx: ^Behaviour_Context, ev: Script_Event, st: ^Eve
   return hit
 }
 
-ev_aggro :: proc(ctx: ^Behaviour_Context, ev: Script_Event, st: ^Event_State) -> bool {
-  if !script_mover_due(ctx, st) {
-    return st.base_i64 != 0
-  }
+// How many monsters within <radius> have their m_idDest pointing at us, and how many do not.
+//
+// ONE WALK FOR BOTH HALVES, because `aggro` and `free_mobs` are the two sides of an AoE farm's phase
+// switch and asking them separately would read the same movers twice per poll for no reason. The
+// `given_up_on` filter is applied to the IDLE side only - see ev_free_mobs for why it has to be there
+// and why it must not be on the attacking side.
+@(private = "file")
+ev_aggro_census :: proc(ctx: ^Behaviour_Context, radius_arg: f64) -> (on_me: int, idle: int, ok: bool) {
   my_id, idok := read_player_objid(ctx.session)
   if !idok || my_id == 0 {
-    return false
+    return 0, 0, false
   }
-  radius := f32(ev.nums[0])
+  radius := f32(radius_arg)
   if radius <= 0 {
     radius = EV_MOVER_RADIUS_MAX
   }
-  hit := false
   for b in script_gather_movers(ctx, radius, nil) {
     if b.kind != .Monster && b.kind != .Unclassified {
       continue
     }
     if mob_targets_player(ctx.session, b.obj, my_id) {
-      hit = true
-      break
+      on_me += 1
+      continue
     }
+    if tc_obj_given_up_on(ctx.session.auto_blocked[:], b.obj, ctx.now) {
+      continue
+    }
+    idle += 1
   }
+  return on_me, idle, true
+}
+
+ev_aggro :: proc(ctx: ^Behaviour_Context, ev: Script_Event, st: ^Event_State) -> bool {
+  if !script_mover_due(ctx, st) {
+    return st.base_i64 != 0 // hold the last verdict until the next poll is due
+  }
+  on_me, _, ok := ev_aggro_census(ctx, ev.nums[0])
+  // 0 and 1 both mean "at least one" - the argument was added after the condition, and every behaviour
+  // written before it says `aggro 30` with nothing in the second slot.
+  want := max(1, int(ev.nums[1]))
+  hit := ok && on_me >= want
+  st.base_i64 = hit ? 1 : 0
+  return hit
+}
+
+// The complement: monsters that are NOT coming for us yet, which in an AoE farm is "how much is left to
+// collect". Going false is what tells a rule list the zone has been picked clean.
+//
+// IT MUST AGREE WITH THE PICKER about what has been given up on, which is why ev_aggro_census applies
+// tc_obj_given_up_on. This condition is the WHEN of the `pull` rule; answering "yes" about monsters the
+// picker will refuse means the rule wins the list, `pull` fails, the list re-reads and picks the same
+// winner - forever. That is the starvation livelock, and ev_mob_in_range carries the same filter for
+// the same reason. The reach gate is deliberately NOT consulted (a WHEN is asked at tick rate and a
+// raycast per candidate is not affordable); RULE_ABORT_BACKOFF_NS plus a lower rule is what covers it.
+//
+// The filter is on the IDLE side only. A monster hitting us is a fact about the world, not a picker
+// verdict - a blacklisted one still has to be cleared, so `aggro` has to keep counting it.
+ev_free_mobs :: proc(ctx: ^Behaviour_Context, ev: Script_Event, st: ^Event_State) -> bool {
+  if !script_mover_due(ctx, st) {
+    return st.base_i64 != 0
+  }
+  _, idle, ok := ev_aggro_census(ctx, ev.nums[1])
+  want := max(1, int(ev.nums[0]))
+  hit := ok && idle >= want
   st.base_i64 = hit ? 1 : 0
   return hit
 }
@@ -3403,6 +5128,158 @@ ev_at_position :: proc(ctx: ^Behaviour_Context, ev: Script_Event, st: ^Event_Sta
   }
   target := [3]f32{cx, ppos[1], cz}
   return engine.dist_horizontal(ppos, target) <= f32(ev.nums[2])
+}
+
+// --- where the route has got to -----------------------------------------------------------------
+//
+// All three read the run's OWN route (Script_Run.route_set, loaded once at rules_begin), not whatever
+// set the radar is editing. A behaviour asks about the route it walks; the editing set is a different
+// thing that happens to have the same shape.
+
+// The route this run walks, or ok=false when it has none. Nothing here is an error worth tracing: a
+// behaviour with no route simply never satisfies a question about one.
+@(private = "file")
+script_route :: proc(ctx: ^Behaviour_Context) -> (set: Waypoint_Set, ok: bool) {
+  run := &ctx.session.script
+  if !run.active || len(run.route_set.waypoints) == 0 {
+    return {}, false
+  }
+  return run.route_set, true
+}
+
+// Near the stop with that name. Distance is horizontal and the stop's Y is the player's, for the same
+// reason a route stores no Y at all (see waypoints.odin).
+@(private = "file")
+ev_at_stop :: proc(ctx: ^Behaviour_Context, ev: Script_Event, st: ^Event_State) -> bool {
+  set, ok := script_route(ctx)
+  if !ok {
+    return false
+  }
+  want := strings.trim_space(script_arg(ctx, ev.strs[0]))
+  if want == "" {
+    return false
+  }
+  ppos, pok := read_player_pos(ctx.session)
+  if !pok {
+    return false
+  }
+  radius := f32(ev.nums[0])
+  if radius <= 0 {
+    radius = 8
+  }
+  // EVERY stop with that name, not the first: nothing stops two stops sharing one, and "am I at the
+  // Water pocket" should be true at either of them rather than at whichever was placed first.
+  for point in set.waypoints {
+    if point.name != want {
+      continue
+    }
+    if engine.dist_horizontal(ppos, {point.position[0], ppos[1], point.position[1]}) <= radius {
+      return true
+    }
+  }
+  return false
+}
+
+// Inside a named section. It reads the CURSOR - the stop being walked to - rather than proximity,
+// which is the difference from at_stop: this is true for the whole leg between two stops of the
+// section, including the walk in, so a rule gated on it covers the pocket rather than flickering.
+@(private = "file")
+ev_in_section :: proc(ctx: ^Behaviour_Context, ev: Script_Event, st: ^Event_State) -> bool {
+  set, ok := script_route(ctx)
+  if !ok {
+    return false
+  }
+  want := strings.trim_space(script_arg(ctx, ev.strs[0]))
+  if want == "" {
+    return false
+  }
+  here := ctx.session.script.route_stop
+  if here < 0 || here >= len(set.waypoints) {
+    return false
+  }
+  return set.waypoints[here].section == want
+}
+
+@(private = "file")
+ev_route_done :: proc(ctx: ^Behaviour_Context, ev: Script_Event, st: ^Event_State) -> bool {
+  return ctx.session.script.active && ctx.session.script.route_done
+}
+
+// THE PAINTED LANE, as something a rule can see. A right-drag on the radar publishes a lane into
+// session.sweep_path (sweep_arm), and before the rule-list cutover that lane was consumed by a branch
+// near the top of auto_tick - so painting one while `auto` ran simply worked. Now the only thing that
+// drives a lane is the `sweep_lane` block, which means a lane does nothing unless the behaviour you are
+// running places that block. This condition is what closes that: any behaviour can say
+// `WHEN a lane is painted DO drive the lane` and paint mode works while it is running.
+//
+// LEVEL, NOT AN EDGE, for exactly the reasons written out for key_pressed above: the rule's own
+// once/while flag turns the level into either meaning. `once` fires one time per stroke (the latch is
+// Condition_State.latched, re-armed when the lane is finished or dropped), and `while` stays true for as
+// long as there is lane left - which is the form `sweep_lane` wants, because a rule that was cut off one
+// tick after arming could never drive anything.
+//
+// session.sweep_on is the whole answer: sweep_finish clears it when the lane is walked out, sweep_clear
+// when it is dropped from the radar or the REPL. No node scan, so this is free on the 20ms tick.
+@(private = "file")
+ev_lane_painted :: proc(ctx: ^Behaviour_Context, ev: Script_Event, st: ^Event_State) -> bool {
+  return ctx.session.sweep_on
+}
+
+// --- where the CLIENT is ------------------------------------------------------------------------
+
+// Are we standing in the world, with a character that can be drawn?
+//
+// THE POINTER IS NOT THE ANSWER, and that is the whole reason this is not a one-liner. g_pPlayer goes
+// null on logout and is repopulated early in the load, so a bare null test says "in the world" while the
+// loading screen is still up and the object is half-built - and the first thing the behaviour does with
+// that answer is walk somewhere. So this asks the same three questions obj_is_selectable asks of a
+// target (live vtable, it really is a mover, m_pModel is mapped), which together are what "drawable"
+// means here.
+//
+// WITHOUT ITS HP GATE, deliberately: `currentHP <= 0` means "do not target this corpse" over there and
+// would mean "you are not in the world" here. You are; you are dead. A behaviour reacting to that has
+// hp_below to do it with.
+ev_in_world :: proc(ctx: ^Behaviour_Context, ev: Script_Event, st: ^Event_State) -> bool {
+  s := ctx.session
+  if !s.attached || s.layout.player_rva == 0 {
+    return false
+  }
+  handle := s.proc_info.handle
+  pt := s.ptr_size == 4 ? engine.Value_Type.U32 : engine.Value_Type.U64
+  player := read_ptr_at(handle, s.proc_info.base + s.layout.player_rva, pt)
+  if player < 0x10000 {
+    return false // logged out, or the load has not got this far
+  }
+  base := s.proc_info.base
+  vtable := read_ptr_at(handle, player, pt)
+  if vtable < base || vtable >= base + uintptr(s.proc_info.module_size) {
+    return false // not a live object yet
+  }
+  if engine.read_obj_type(handle, player, s.layout.pos_off) != s.layout.mover_type {
+    return false
+  }
+  model := read_ptr_at(handle, player + uintptr(s.layout.model_off), pt)
+  if model < 0x10000 {
+    return false // allocated but not yet drawable - still the loading screen
+  }
+  _, mapped := engine.read_value(handle, model, pt)
+  return mapped
+}
+
+// A map id that cannot be read is NOT a match. During a zone change the world pointer is null or
+// half-built, which is exactly when this is being asked - and answering "yes" there would let the next
+// step run into a loading screen, the failure the block exists to prevent.
+ev_on_map :: proc(ctx: ^Behaviour_Context, ev: Script_Event, st: ^Event_State) -> bool {
+  id, ok := waypoint_current_map(ctx.session)
+  return ok && f64(id) == ev.nums[0]
+}
+
+ev_window_open :: proc(ctx: ^Behaviour_Context, ev: Script_Event, st: ^Event_State) -> bool {
+  title := strings.trim_space(script_arg(ctx, ev.strs[0]))
+  if title == "" {
+    return false // an empty fragment matches every window, which is never what anyone meant
+  }
+  return wnd_title_on_screen(ctx.session, title, ctx.now)
 }
 
 // --- shared helpers used by the tables ---------------------------------------------------------

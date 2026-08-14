@@ -78,6 +78,42 @@ gui_waypoint_menu :: proc(ps: ^Panel_State, f: ^Gui_Frame) {
       imgui.EndDisabled()
     }
 
+    // HOW THE ROUTE IS WALKED. Two facts about the set as a whole, under the buttons that act on it -
+    // a route that runs once and a route that loops are different enough that not saying which is
+    // which on the panel you build it in would be a gap.
+    imgui.Dummy({0, px(4)})
+    loops := !f.waypoint_once
+    if imgui.Checkbox("Loop the route", &loops) {
+      panel_enqueue(ps, fmt.tprintf("waypoints loop %s", loops ? "on" : "off"))
+    }
+    if imgui.IsItemHovered() {
+      imgui.SetTooltip("On: 'patrol' walks it round and round. Off: it walks once through and then finishes, which is what a dungeon run wants - pair it with a 'WHEN route finished DO stop' rule.")
+    }
+
+    // The sections, with their repeats. Only when there are any: a heading over nothing is a feature
+    // announcing itself to somebody who has not used it yet.
+    if len(f.waypoint_sections) > 0 {
+      imgui.Dummy({0, px(4)})
+      imgui.PushStyleColorImVec4(.Text, COL_TEXT_DIM)
+      imgui.TextUnformatted("SECTIONS")
+      imgui.PopStyleColor(1)
+      for s, i in f.waypoint_sections {
+        imgui.PushIDInt(i32(i))
+        imgui.TextUnformatted(fmt.ctprintf("%s", s.name))
+        imgui.SameLine(0, px(8))
+        repeat := i32(s.repeat)
+        imgui.SetNextItemWidth(px(110))
+        if imgui.InputInt("##rep", &repeat) {
+          repeat = clamp(repeat, 1, 99)
+          panel_enqueue(ps, fmt.tprintf("waypoints repeat %d %s", repeat, s.name))
+        }
+        if imgui.IsItemHovered() {
+          imgui.SetTooltip("How many times the route walks this run of stops before carrying on. 1 = once.")
+        }
+        imgui.PopID()
+      }
+    }
+
     imgui.PushStyleColorImVec4(.Text, COL_TEXT_DIM)
     imgui.TextUnformatted("click places   drag moves   right-click a flag")
     imgui.PopStyleColor(1)
@@ -167,7 +203,9 @@ gui_waypoint_context_menu :: proc(ps: ^Panel_State, f: ^Gui_Frame) {
   // One-shot seed: after this the boxes are the user's, and re-seeding every frame would fight typing.
   if !ps.waypoint_context_seeded {
     panel_buf_set(ps.waypoint_name[:], row.name)
+    panel_buf_set(ps.waypoint_section[:], row.section)
     ps.waypoint_order = i32(index + 1)
+    ps.waypoint_dwell = row.dwell
     ps.waypoint_context_seeded = true
   }
 
@@ -178,17 +216,52 @@ gui_waypoint_context_menu :: proc(ps: ^Panel_State, f: ^Gui_Frame) {
 
   imgui.TextUnformatted("Name")
   imgui.SetNextItemWidth(px(220))
-  // EnterReturnsTrue so Enter commits: the menu is a two-field form and reaching for the mouse to
-  // confirm a name you just typed is the slow path.
+  // EnterReturnsTrue so Enter commits: the menu is a form and reaching for the mouse to confirm a name
+  // you just typed is the slow path.
   name_committed := imgui.InputText("##waypointname", cstring(raw_data(ps.waypoint_name[:])), len(ps.waypoint_name), {.EnterReturnsTrue})
   imgui.PushStyleColorImVec4(.Text, COL_TEXT_DIM)
-  imgui.TextUnformatted("names the chart section on import")
+  imgui.TextUnformatted("a rule can fire at a named stop ('at_stop')")
   imgui.PopStyleColor(1)
 
   imgui.TextUnformatted("Position in the route")
   imgui.SetNextItemWidth(px(120))
   order_committed := imgui.InputInt("##waypointorder", &ps.waypoint_order)
   ps.waypoint_order = clamp(ps.waypoint_order, 1, i32(len(f.waypoint_rows)))
+
+  // --- what the stop DOES. Applied immediately rather than on Apply: they are a checkbox and two
+  // small fields with no ambiguity about what "committing" them means, and making you press Apply to
+  // tick a box is the kind of thing that gets called clunky and is right.
+  imgui.Separator()
+  jump := row.jump
+  if imgui.Checkbox("Jump at this stop", &jump) {
+    panel_enqueue(ps, fmt.tprintf("waypoints jump %d %s", index + 1, jump ? "on" : "off"))
+  }
+  if imgui.IsItemHovered() {
+    imgui.SetTooltip("Face the stop, walk at it and JUMP - for a ledge you cannot walk up. It still walks the rest of the way afterwards.")
+  }
+
+  imgui.TextUnformatted("Hold here (seconds)")
+  imgui.SetNextItemWidth(px(120))
+  if imgui.InputFloat("##waypointdwell", &ps.waypoint_dwell, 0.5, 1, "%.1f") {
+    ps.waypoint_dwell = clamp(ps.waypoint_dwell, 0, 600)
+    panel_enqueue(ps, fmt.tprintf("waypoints dwell %d %v", index + 1, ps.waypoint_dwell))
+  }
+  if imgui.IsItemHovered() {
+    imgui.SetTooltip("Stand still here before walking on. The rules keep being read while you wait, so anything worth doing still interrupts it - which is why this beats walking a small extra loop when a scan needs longer.")
+  }
+
+  imgui.TextUnformatted("Section")
+  imgui.SetNextItemWidth(px(220))
+  section_committed := imgui.InputTextWithHint(
+    "##waypointsection",
+    "group with its neighbours",
+    cstring(raw_data(ps.waypoint_section[:])),
+    len(ps.waypoint_section),
+    {.EnterReturnsTrue},
+  )
+  imgui.PushStyleColorImVec4(.Text, COL_TEXT_DIM)
+  imgui.TextUnformatted("neighbours sharing a name are one run ('in_section')")
+  imgui.PopStyleColor(1)
 
   imgui.Separator()
 
@@ -205,14 +278,17 @@ gui_waypoint_context_menu :: proc(ps: ^Panel_State, f: ^Gui_Frame) {
     return
   }
 
-  if apply || name_committed || order_committed {
+  if apply || name_committed || order_committed || section_committed {
     typed := strings.trim_space(panel_buf_str(ps.waypoint_name[:]))
     if typed != row.name {
       // An empty box means "unnamed", which `waypoints rename <n>` with no name spells.
       panel_enqueue(ps, fmt.tprintf("waypoints rename %d %s", index + 1, typed))
     }
-    // Order LAST: renaming addresses the waypoint by index, so moving it first would rename whatever
-    // landed in the old slot instead.
+    if section := strings.trim_space(panel_buf_str(ps.waypoint_section[:])); section != row.section {
+      panel_enqueue(ps, fmt.tprintf("waypoints section %d %s", index + 1, section))
+    }
+    // Order LAST: every command above addresses the waypoint by index, so moving it first would apply
+    // them to whatever landed in the old slot instead.
     if int(ps.waypoint_order) != index + 1 {
       panel_enqueue(ps, fmt.tprintf("waypoints move %d %d", index + 1, ps.waypoint_order))
     }

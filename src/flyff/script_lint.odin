@@ -49,6 +49,14 @@ Chart_Problem :: struct {
   level: Chart_Problem_Level,
   text:  string, // what is wrong
   hint:  string, // what to do about it
+  // Is this about the DOCUMENT, or about this machine? The header above says every check here is
+  // answerable from the document alone, and one of them is not: whether a named interaction has been
+  // recorded is a question about the interactions/ directory. That is still worth saying to the person
+  // authoring - it is how a typo in a name gets caught - but it is not a defect in the behaviour, so
+  // anything asserting that a SHIPPED behaviour lints clean has to be able to tell the two apart.
+  // Without this, seeding a behaviour that drives a recording nobody has made yet turns the selftest
+  // permanently red on every fresh checkout, and a suite that is always red is a suite nobody reads.
+  environmental: bool,
 }
 
 // Everything wrong with <doc>, worst first. Strings are allocated from <allocator> (temp by default), so
@@ -137,6 +145,30 @@ lint_rules :: proc(doc: ^Behaviour_Doc, out: ^[dynamic]Chart_Problem) {
         break
       }
     }
+    // A key-triggered rule left as a WHILE rule. Both readings are legitimate - hold-to-run is exactly
+    // what `while` is for - so this is a note and never a warning. It is here because the consequence
+    // is invisible in the list and surprising the first time: let go of the key and the rule is stopped
+    // where it stands, mid-walk or mid-fight, because a level rule ends the moment its WHEN does.
+    if level == .Note {
+      for rule in doc.rules {
+        if !rule.enabled || rule.fire_on_edge {
+          continue
+        }
+        for i in 0 ..< condition_row_count(rule.condition) {
+          row := condition_row(rule.condition, i)
+          if row.kind != .Key_Pressed || row.negate {
+            continue
+          }
+          append(out, Chart_Problem{
+            node  = rule.id,
+            level = .Note,
+            text  = fmt.aprintf("rule '%s' runs only while you HOLD %s - letting go stops it mid-step", rule.label, row.strs[0] == "" ? "the key" : row.strs[0]),
+            hint  = "that is what hold-to-do-this wants; for 'do the whole thing when I tap it', set the rule to 'once, when it starts'",
+          })
+          break
+        }
+      }
+    }
     // Not a fault - it is a deliberate declaration - but it changes what every targeting step in the
     // behaviour does, and nothing in the list itself shows it. A note is how this pane says "know this
     // about what you are reading".
@@ -147,12 +179,146 @@ lint_rules :: proc(doc: ^Behaviour_Doc, out: ^[dynamic]Chart_Problem) {
         hint  = "written for a map whose floor props do not really block; untick it in the options tab for anywhere else",
       })
     }
+    if level == .Warning {
+      lint_route_references(doc, out)
+      lint_fence_reference(doc, out)
+    }
     for rule in doc.rules {
       // A rule's WHEN is a Script_Condition and a step is a Script_Step, so both go through exactly
       // the argument checks the catalog already drives - see lint_arguments.
       lint_condition_arguments(rule.id, rule.condition, set_names, level, out)
       for s in rule.steps {
         lint_arguments(s, set_names, level, out)
+      }
+    }
+  }
+}
+
+// A behaviour that names an area which is not there. Silent at runtime in the worst way: the run starts,
+// says so once on a console you may not be looking at, and then farms the WHOLE MAP - which is the exact
+// thing naming an area was meant to prevent. A warning rather than an error, for the same reason the
+// route one is: a fence is a separate file and may simply not have been drawn on this machine yet.
+lint_fence_reference :: proc(doc: ^Behaviour_Doc, out: ^[dynamic]Chart_Problem) {
+  if doc.fence == "" {
+    return
+  }
+  probe: Fence
+  if !fence_read(&probe, doc.fence) {
+    append(out, Chart_Problem{
+      level = .Warning,
+      text  = fmt.aprintf("this behaviour's area '%s' does not exist, so it would run unfenced", doc.fence),
+      hint  = "draw it on the radar (E) and 'fence save', or pick another in the behaviour settings",
+    })
+  }
+  fence_destroy(&probe)
+}
+
+// `at_stop 'Watr'`, `in_section 'water'`, `route_goto 'Watr'`: a name that is not on the behaviour's
+// route.
+//
+// This is the one mistake the route vocabulary makes easy, and it is invisible at runtime - the
+// condition just never fires, so the rule silently never runs and the behaviour looks like it is
+// ignoring a whole section of the map. `route_goto` is worse still: it fails the step, which aborts
+// the rest of its rule, so a mistyped pocket name turns "go round again until it is dead" into
+// "wander off", which is the exact bug the block was added to fix. Worth a warning rather than an
+// error: the route is a separate file that may not be written yet, and half-finished work is a normal
+// state to save in.
+@(private = "file")
+lint_route_references :: proc(doc: ^Behaviour_Doc, out: ^[dynamic]Chart_Problem) {
+  uses := false
+  for rule in doc.rules {
+    for i in 0 ..< condition_row_count(rule.condition) {
+      #partial switch condition_row(rule.condition, i).kind {
+      case .At_Stop, .In_Section, .Route_Done:
+        uses = true
+      }
+    }
+    for step in rule.steps {
+      if step.op == .Action && step.action.kind == .Route_Goto {
+        uses = true
+      }
+    }
+  }
+  if !uses {
+    return
+  }
+  if doc.route == "" {
+    append(out, Chart_Problem{
+      level = .Warning,
+      text  = "a rule asks where the route has got to, but this behaviour has no route",
+      hint  = "pick one in the behaviour settings (the gear), or the rule can never fire",
+    })
+    return
+  }
+  // Reading the file from the linter is the same call the browser and the editor already make off the
+  // draw phase - a waypoints set is not session state and nothing holds a lock over it.
+  set, ok := waypoint_read(doc.route)
+  if !ok {
+    append(out, Chart_Problem{
+      level = .Warning,
+      text  = fmt.aprintf("this behaviour's route '%s' does not exist", doc.route),
+      hint  = "draw it on the radar (W) and 'waypoints save', or pick another in the behaviour settings",
+    })
+    return
+  }
+  defer waypoint_set_free(&set)
+
+  for rule in doc.rules {
+    for i in 0 ..< condition_row_count(rule.condition) {
+      row := condition_row(rule.condition, i)
+      want := strings.trim_space(row.strs[0])
+      // An @name is resolved at run time out of a variable, so there is nothing to check here.
+      if want == "" || strings.has_prefix(want, "@") {
+        continue
+      }
+      found := false
+      what := ""
+      #partial switch row.kind {
+      case .At_Stop:
+        what = "stop"
+        for point in set.waypoints {
+          if point.name == want {
+            found = true
+            break
+          }
+        }
+      case .In_Section:
+        what = "section"
+        for point in set.waypoints {
+          if point.section == want {
+            found = true
+            break
+          }
+        }
+      case:
+        continue
+      }
+      if !found {
+        append(out, Chart_Problem{
+          node  = rule.id,
+          level = .Warning,
+          text  = fmt.aprintf("route '%s' has no %s called '%s', so this rule can never fire", doc.route, what, want),
+          hint  = fmt.aprintf("'waypoints load %s' then 'waypoints show' lists what it does have", doc.route),
+        })
+      }
+    }
+    // `route_goto` takes EITHER spelling, so it is checked against both - waypoint_find is the same
+    // lookup the block itself does at run time, which is what stops the two from disagreeing.
+    for step in rule.steps {
+      if step.op != .Action || step.action.kind != .Route_Goto {
+        continue
+      }
+      want := strings.trim_space(step.action.strs[0])
+      if want == "" || strings.has_prefix(want, "@") {
+        continue
+      }
+      if _, found := waypoint_find(set, want); !found {
+        append(out, Chart_Problem{
+          node  = step.id,
+          level = .Warning,
+          text  = fmt.aprintf("route '%s' has no stop or section called '%s', so this step always fails", doc.route, want),
+          hint  = fmt.aprintf("'waypoints load %s' then 'waypoints show' lists what it does have", doc.route),
+        })
       }
     }
   }
@@ -269,6 +435,21 @@ lint_payload :: proc(
             hint  = "try a single letter or digit, or space / enter / esc / tab / f1-f12",
           })
         }
+      }
+    case .Interaction_Name:
+      // A WARNING, not an error, and for a different reason than .Choice's below: the file genuinely
+      // may not exist yet. A chart is allowed to be written before the interaction it drives is
+      // recorded, exactly as it is allowed to name a route that has not been walked - what is not
+      // allowed is finding out at 3am that the name was a typo.
+      if level == .Warning && !interaction_exists(raw) {
+        append(out, Chart_Problem{
+          node  = node,
+          level = .Warning,
+          text  = fmt.aprintf("no interaction called '%s' is saved", raw),
+          hint  = "record it with `wnd record <name>`; `wnd interactions` lists what is there",
+          // The one check in this file that reads the disk rather than the document - see the field.
+          environmental = true,
+        })
       }
     case .Choice:
       // A WARNING, never an error. `choices` is what the block knows about today; a value outside it

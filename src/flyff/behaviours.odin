@@ -30,6 +30,10 @@ Behaviour_Def :: struct {
   test:  bool, // runs with nothing attached (the verification set)
   build: proc(b: ^Rule_Builder),
   route: string, // the waypoint set `patrol` walks, for a behaviour that has one
+  // Turn the reach gate off run-wide, for a map where it is simply wrong. A seeded behaviour has to be
+  // able to say this for the same reason it has to be able to name a route: it is a property of the
+  // behaviour, and one that only exists once somebody ticks a box in the editor is not a default.
+  ignore_collision: bool,
 }
 
 // Written to behaviours/ when the file is not there. Not a lookup table - nothing resolves a run
@@ -46,6 +50,22 @@ SEED_BEHAVIOURS := [?]Behaviour_Def {
   {
     name = "sweep", blurb = "clear a painted lane, taking only what is already in reach ('sweep to x,z')",
     build = bh_sweep,
+  },
+  {
+    name = "aoefarm",
+    blurb = "AoE farm: pull groups onto you with a targeted splash (F1, or F2 for a monster standing alone), " +
+    "then stand still and clear the pile with Q. Draw an area on the radar with E, save it, and name it under " +
+    "the gear - the collecting wanders out of the spawn without one.",
+    build = bh_aoe_farm,
+  },
+  {
+    name = "tower_relog",
+    blurb = "Reset into the Forsaken Tower: teleport to town (F9), log out (F8), log back in as indig01 from " +
+    "Fast login, walk to Gardien and take Floor B6. Needs three recorded interactions - logout_confirm, " +
+    "fast_login and tower_b6 - and 'wndpress on'. Record them with 'wnd record'.",
+    build = bh_tower_relog,
+    route = "towernpc",
+    ignore_collision = true,
   },
 }
 
@@ -128,12 +148,17 @@ bhv_seed_defaults :: proc(quiet := true) -> int {
 
 // THE FARM LOOP. Kill whatever is around, nearest threat first.
 //
-// The attack key is deliberately BLANK: `auto` has never pressed one itself. Damage comes from an armed
-// interrupt (the `attack` behaviour, trigger focus_live -> press_key F2) or from the player, and wiring
-// a key in here would change what `auto` DOES rather than how it is written.
+// IT PRESSES ITS OWN ATTACK KEY. The key used to be deliberately blank, on the reasoning that damage
+// was somebody else's job - an always-on `attack` behaviour, or the player. That was true when arming
+// one was a single command you already had armed; it stopped being true when the always-on list became
+// a per-session thing you have to remember, and "auto targets everything and hits none of it" is not a
+// farm loop. F2 because it is the attack every other behaviour in the set already presses.
+//
+// Blank is still expressible - clear the key in the editor, or `kill` with no key argument - so a setup
+// that really does drive damage from elsewhere loses nothing.
 bh_auto :: proc(b: ^Rule_Builder) {
   rule_row(b, "Kill whatever is around", all(always()))
-  rule_step(b, do_kill())
+  rule_step(b, do_kill(key = "f2"))
 }
 
 // HUNT: commit to one monster and never drop it.
@@ -144,7 +169,7 @@ bh_auto :: proc(b: ^Rule_Builder) {
 // two edges point. It is now one argument on one verb.
 bh_hunt :: proc(b: ^Rule_Builder) {
   rule_row(b, "Commit to one monster and never let go", all(always()))
-  rule_step(b, do_kill(sidestep = true))
+  rule_step(b, do_kill(key = "f2", sidestep = true))
 }
 
 // SWEEP: clear a painted lane, never leaving it.
@@ -159,10 +184,168 @@ bh_sweep :: proc(b: ^Rule_Builder) {
   // NOT `always` - that would shadow the lane row below it and the sweep would never move. The
   // rule-list linter catches exactly this, and caught it here.
   rule_row(b, "Clear what is already in reach", all(mob_within("", 0)))
-  rule_step(b, do_kill(in_range = true))
+  rule_step(b, do_kill(key = "f2", in_range = true))
 
-  rule_row(b, "Drive the painted lane", all(always()))
+  // `lane_painted` rather than `always`: the old `always` said "this row is the fall-through", which is
+  // true only in a behaviour that exists to sweep. As a condition it is portable - these two rows drop
+  // into any behaviour above its normal farm row and make a right-drag on the radar mean something
+  // there too, which is the whole point of the condition existing.
+  rule_row(b, "Drive the painted lane", all(lane_painted()))
   rule_step(b, do_sweep_lane())
+}
+
+// AOE FARM: collect a pile, then stand still and clear it.
+//
+// A different loop from `auto`, not a variant of it. Instead of killing one monster at a time you cast a
+// targeted splash at whichever monster has the most idle friends around it, making that whole group
+// chase you; you repeat until the area is mostly angry monsters; then you stop moving and spam a
+// self-centred AoE while they walk into it. Then you collect again - the survivors plus whatever
+// respawned.
+//
+// FOUR ROWS, AND THE ORDER IS THE ENTIRE DESIGN. Each one is the answer to a trap this codebase has
+// already paid for once:
+//
+//   - THE CLEAR ROWS SIT ABOVE THE PULL, because rules_arbitrate only lets a strictly HIGHER rule
+//     preempt. Below the pull they could never run at all: `pull`'s WHEN would win every tick.
+//   - THEY ARE `once`, NOT `while`. A while rule is stopped the instant its WHEN goes false, so a clear
+//     triggered by "twelve on me" would be yanked off the job at the eleventh corpse and go back to
+//     collecting mid-fight. `once` latches and runs the step to completion; the step's own `until` is
+//     the real terminator. Same distinction that abandoned a boss mid-kill in `wilds`.
+//   - THE PULL'S WHEN IS `free_mobs 1`, NOT `always`. With `always` it would win the list and then abort
+//     at 2Hz once there was nothing left to collect, and everything below it would only ever run inside
+//     a 500ms backoff window - the starvation livelock, in its flip-flopping form. As a condition it
+//     simply goes false and hands over cleanly.
+//   - ROW 4 IS THE FLOOR. `free_mobs` cannot afford a reach raycast per candidate at tick rate, so it
+//     can report monsters `pull` will refuse. If that happens while something is hitting us, row 4 makes
+//     sure the character is at least fighting rather than standing still failing to pick.
+//
+// Both clear rows re-arm themselves: after a clear nothing is on you, their conditions go false, the
+// latch clears.
+//
+// NO ROUTE AND NO AREA are named here. An AoE farm is one spot, not a walk - and the geo-fence is what
+// stops the collecting wandering out of the spawn (monsters de-aggro once dragged too far from where
+// they were pulled). Draw one with E on the radar, save it, and name it in the gear popup; naming a
+// fence this file cannot know about would only produce a lint warning on a fresh install.
+//
+// The keys and the six numbers are all arguments, so tuning is an edit in the editor rather than a
+// rebuild. F1 splash / F2 single / Q clear are placeholders that match nothing in particular.
+bh_aoe_farm :: proc(b: ^Rule_Builder) {
+  ZONE :: f32(45) // how far out "the spawn" reaches, for every count and every clear
+  CAP :: 12 // how many on you is a big enough pile
+  LEFT :: 3 // fewer idle monsters than this and the zone is picked clean
+
+  rule_row(b, "The pile is big enough - clear it", all(aggro_on_me(ZONE, CAP)), fire_on_edge = true)
+  rule_step(b, do_aoe("q", ZONE, target = true), all(not(aggro_on_me(ZONE))))
+
+  rule_row(
+    b, "The zone is picked clean - clear what I have",
+    all(aggro_on_me(ZONE), not(free_mobs(LEFT, ZONE))), fire_on_edge = true,
+  )
+  rule_step(b, do_aoe("q", ZONE, target = true), all(not(aggro_on_me(ZONE))))
+
+  rule_row(b, "Collect another group", all(free_mobs(1, ZONE)))
+  rule_step(b, do_pull("f1", single_key = "f2", radius = 6, cast_range = 18))
+
+  rule_row(b, "Something is on me and nothing above worked", all(aggro_on_me(ZONE)))
+  rule_step(b, do_aoe("q", ZONE, target = true), all(not(aggro_on_me(ZONE))))
+}
+
+// TOWER RELOG: teleport to town, log out, log back in on another character, and enter the dungeon.
+//
+// THE FIRST BEHAVIOUR THAT OUTLIVES ITS OWN CHARACTER, and that is what makes it shaped differently
+// from everything above. For most of the minute it takes there is no player object, no world and no
+// route to walk - so the four rows are not four things to do, they are four PLACES THE CLIENT CAN BE,
+// and each one hands over by leaving the client somewhere the next row recognises.
+//
+// WHY A PHASE VARIABLE when the rule list is meant to make positions unnecessary. Because the world
+// cannot tell these phases apart on its own: `in_world` is just as true standing in town at the start
+// as it is after the relog, so a row gated on the world alone would fire at tick 1 and skip the whole
+// point. The variable is what distinguishes "before" from "after" here.
+//
+// EVERY ROW IS `once`. A rule list has no end, so an `always` row would come back round and press F9
+// again the moment anything below it finished - the edge latch is what makes a one-way sequence
+// expressible at all (see bh_test_vars, which uses the same trick to spell "do this at the start").
+// The cost is that an aborted row cannot retry, which is exactly why row 1 exists.
+//
+// SO THE ORDER HERE IS SEQUENCE, NOT URGENCY, which is the one thing to keep in mind before moving a
+// row: a latched `once` rule steps aside for ever, so each row simply hands the list to the one below
+// it. Everywhere else in this file position means "interrupt what is running", and it still does -
+// that is precisely what row 1 uses it for.
+//
+// THE ROWS RUN TOP TO BOTTOM AND THAT IS LOAD-BEARING, not just tidy. Variables are SESSION-scoped, not
+// run-scoped: `script run tower_relog` does not clear them (script_selftest_behaviours has to clear
+// them by hand, which is the proof), so a second run starts with `phase` still holding whatever the
+// first one left. With the opening move BELOW the phase rows, that stale value would win tick 1 and the
+// run would skip straight to walking at the NPC without ever logging out. Above them it cannot: only a
+// strictly higher rule preempts, so row 2 takes the list on tick 1 whatever `phase` says and its first
+// step overwrites it.
+//
+// ROW 1 IS THE WATCHDOG, and it is not decoration. Every other row can abort - a dialog that never
+// opens, a login screen that looks different, an NPC that walked off - and because they are `once`,
+// aborting means the run goes quiet rather than looping. Five minutes is far longer than the whole
+// sequence takes and far shorter than a farming session, so it turns "it silently did nothing" into a
+// red banner. It is the shape module_help recommends for a time limit: a rule, not a mode.
+//
+// THREE RECORDINGS, deliberately not three hardcoded press sequences. Every window in this chain is
+// server-custom (the Fast login panel, the tower's floor list) so nothing about them is knowable from
+// the client source - `wnd record` captures the ids AND the waits between them, which is what makes the
+// replay re-sync against server latency instead of guessing at sleeps. See interaction.odin.
+bh_tower_relog :: proc(b: ^Rule_Builder) {
+  // The NPC that takes you into the tower. A literal because a seeded behaviour is a starting point you
+  // edit - `script show tower_relog` prints it and the editor makes it a text field. It must be the
+  // EXACT name, case aside: name_matches compares whole strings, not fragments.
+  NPC :: "Gardien"
+  // The map F9 lands you on, and the one Gardien stands on - it is the `map` line of the towernpc
+  // waypoint set, so the two cannot drift apart without the route breaking too.
+  TOWN_MAP :: 1
+
+  rule_row(b, "Watchdog - a relog does not take five minutes", all(after_minutes(5)), fire_on_edge = true)
+  // No quotes in the message: a .bhv string argument is single-quoted, so an embedded quote ends it
+  // early and the rest of the line is read as the next argument. The round-trip selftest catches it.
+  rule_step(b, do_alert("tower relog stalled - script trace says where", "danger", 0))
+  rule_step(b, do_stop())
+
+  // The opening move: `once` against `always` is how a rule list says "at the start".
+  //
+  // THE WAIT AFTER F9 ENDS WHEN THE TELEPORT LANDS, not after a fixed count. It has to cover a cast
+  // plus a zone load, and F8 pressed a moment too early logs you out at the FARM SPOT rather than in
+  // town - so a fixed number is either too slow every single run or occasionally wrong, and 8 seconds
+  // was visibly the former. `on_map` is the honest test: at_position compares x/z only, so a dungeon
+  // can sit on top of a town coordinate, and `in_world` stays true across a teleport for most of it.
+  // The 25 is only a ceiling now; the step ends the moment the map is TOWN_MAP.
+  rule_row(b, "Teleport to town, then log out", all(always()), fire_on_edge = true)
+  rule_step(b, do_var("phase", "logout")) // FIRST, so a stale phase from an earlier run cannot survive
+  rule_step(b, do_key("f9"))
+  rule_step(b, do_wait(25), all(on_map(TOWN_MAP)))
+  rule_step(b, do_key("f8"))
+  rule_step(b, do_npc_run("logout_confirm"))
+  rule_step(b, do_var("phase", "login"))
+
+  // BOTH ROWS OF THIS CONDITION MATTER. `phase` alone would fire while the client was still tearing the
+  // world down, and `window_open` alone would fire if that panel were ever on screen for another reason.
+  // Together they say "the logout finished AND the login screen is up", which is the only moment the
+  // recording below was made in.
+  rule_row(b, "Log back in as indig01", all(var_is("phase", "login"), window_open("Fast login")), fire_on_edge = true)
+  rule_step(b, do_npc_run("fast_login"))
+  rule_step(b, do_var("phase", "enter"))
+
+  // `patrol` walks the one stop of the `towernpc` route, so where Gardien stands is an editable
+  // waypoint rather than a number baked in here. `in_world` is what holds this row off through the
+  // whole world load. The wait after the target is for the server to acknowledge the selection - the
+  // menu answer inside the recording is refused outright if GetObjFocus() is still NULL when it lands
+  // (interaction_step_run).
+  // THREE ROWS, and none is redundant: the phase says the login finished, `in_world` says the character
+  // is built and drawable, and `on_map` says the world that got built is the RIGHT one. Without the last
+  // of those the route could start walking during a load that lands somewhere else.
+  rule_row(
+    b, "Walk to " + NPC + " and take Floor B6",
+    all(var_is("phase", "enter"), in_world(), on_map(TOWN_MAP)), fire_on_edge = true,
+  )
+  rule_step(b, do_patrol())
+  rule_step(b, do_target(NPC))
+  rule_step(b, do_wait(0.5))
+  rule_step(b, do_npc_run("tower_b6"))
+  rule_step(b, do_stop())
 }
 
 // ===========================================================================

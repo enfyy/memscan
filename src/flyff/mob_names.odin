@@ -83,7 +83,8 @@ MOB_NAME_CORPUS := [?]string {
   "Watangka", "Wheelem", "Wildwood Shaman", "Wildwood Stalker", "Worm Veduque", "Yetti",
   "Zombiger", "Mortom", "Captain Catsy", "Captain Harpy",
   "Water Totem pole", "Wind Totem pole", "Earth Totem pole", "Fire Totem pole",
-  "Hanya, the avenger", "Lilieth, legendary thief", "Lord of Nightmare"
+  "Hanya, the avenger", "Lilieth, legendary thief", "Lord of Nightmare", "Turtle King",
+  "Phalanx", "Silverwing Duchess",
 }
 
 // Case-insensitive membership. Used to keep a name that is already a badge out of the suggestions,

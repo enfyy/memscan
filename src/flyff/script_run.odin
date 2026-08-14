@@ -66,6 +66,9 @@ script_exit_current :: proc(ctx: ^Behaviour_Context) {
 script_teardown :: proc(ctx: ^Behaviour_Context) {
   script_exit_current(ctx)
   run := &ctx.session.script
+  // Interactions were loaded for THIS run (interaction.odin). Dropping them here rather than keeping
+  // them for the session is what makes a re-recorded .npc take effect on the next run.
+  interaction_cache_reset(ctx.session)
   // NO LATCH HANDOVER. The globals are one list with one latch, evaluated in one place whether or not
   // anything is running (globals_tick), so there is nothing to give back. This used to be half of a
   // two-way copy that existed purely because a hoisted watcher was a SECOND owner of the same edge.
@@ -85,6 +88,10 @@ script_teardown :: proc(ctx: ^Behaviour_Context) {
   if run.name == "auto" {
     ctx.session.auto_on = false
   }
+  // Give back the fence the behaviour brought with it, if it brought one. Here rather than in
+  // script_run_free because that has no session - and because this is the path every ending goes
+  // through, which is the property that makes the swap safe to do at all.
+  rules_restore_fence(ctx.session)
   run.active = false
 }
 
@@ -143,20 +150,14 @@ script_condition_armed :: proc(state: Condition_State) -> bool {
 
 
 // Attribute one confirmed kill to the running script's per-species tally, so `kills_of '<name>' <n>`
-// can count them. Called from both auto kill sites beside lb_record_kill, and resolves the name the
-// same way it does: the committed pick's name (lb_cur_name, set at pick time - the object may already
-// be freed by now), falling back to a live read. No-op unless a script is running.
-script_note_kill :: proc(session: ^Session, killed_obj: uintptr) {
+// can count them. Called from record_kill_event, which resolves the species through kill_species_name
+// for this and both other tallies. No-op unless a script is running.
+script_note_kill :: proc(session: ^Session, killed_obj: uintptr, name_override := "") {
   run := &session.script
   if !run.active {
     return
   }
-  name := panel_buf_str(session.lb_cur_name[:])
-  if name == "" {
-    if nm, ok := engine.read_obj_name(session.proc_info.handle, session.ptr_size, killed_obj, session.layout.name_off); ok {
-      name = nm
-    }
-  }
+  name := kill_species_name(session, killed_obj, name_override)
   if name == "" {
     return
   }
@@ -352,8 +353,16 @@ script_reset :: proc(session: ^Session) -> bool {
   run.entered = false
   run.steps_done = 0
   run.stop_requested = false
+  run.abort_made_progress = false // belongs to a failure the rewind has just forgotten about
   run.started_at = now
   run.step_at = now
+  // The route goes back to its first stop too. "Read the list from the top again" has to mean the
+  // route as well as the rules - a reset that left the cursor 30 stops in would restart a dungeon run
+  // at the boss, and route_done would leave a `once` route refusing to walk at all.
+  run.route_stop = 0
+  run.route_pass = 0
+  run.route_attempts = 0
+  run.route_done = false
   delete(run.last_line)
   run.last_line = ""
   for k in run.kills_by_name {
@@ -365,6 +374,8 @@ script_reset :: proc(session: ^Session) -> bool {
   // would make a rewound behaviour either refuse to fire or fire instantly.
   for &rule in run.rules {
     rule.fires = 0
+    rule.aborts = 0
+    rule.blocked_until = 0 // a rewound behaviour is not still standing aside for a failure it has forgotten
     rule.condition_state = {}
     script_arm_condition(&ctx, rule.condition, &rule.condition_state)
     for &s in rule.steps {
@@ -539,9 +550,9 @@ script_status_line :: proc(session: ^Session) -> string {
   }
   state := "idle"
   if run := &session.script; run.active {
-    // An interrupt outranks the behaviour's own state on this line, because while one has control the
-    // behaviour is suspended and its rule is NOT what is happening.
-    what := run.paused ? "PAUSED" : (session.global_active >= 0 ? "INTERRUPT" : "RUNNING")
+    // An always-on behaviour outranks the running one's own state on this line, because while one has
+    // control the behaviour underneath is suspended and its rule is NOT what is happening.
+    what := run.paused ? "PAUSED" : (session.global_active >= 0 ? "ALWAYS-ON" : "RUNNING")
     state = fmt.tprintf("%s '%s' - %s", what, run.name, script_where(run))
   }
   sensing := session.bh_sense_on ? ", sensing on" : ""
@@ -569,12 +580,18 @@ script_print_status :: proc(session: ^Session) {
     mark := i == run.active_rule ? ">" : " "
     b := strings.builder_make(context.temp_allocator)
     script_write_condition(&b, rule.condition, true)
+    // A rule that keeps ABORTING is the failure mode worth seeing at a glance - it is a rule that wants
+    // to run and cannot, and before the abort-backoff existed it was also a rule that silently starved
+    // everything under it. `!3` reads as "failed three times".
+    aborts := rule.aborts == 0 ? "" : fmt.tprintf("  !%d", rule.aborts)
+    waiting := rule.blocked_until != 0 && now < rule.blocked_until ? "  [standing aside]" : ""
     fmt.printfln(
-      "  %s %2d. WHEN %-34s %s%s   x%d",
+      "  %s %2d. WHEN %-34s %s%s   x%d%s%s",
       mark, i + 1, strings.to_string(b), rule.label,
-      rule.enabled ? "" : "  [OFF]", rule.fires,
+      rule.enabled ? "" : "  [OFF]", rule.fires, aborts, waiting,
     )
   }
+  script_print_pick_stages(session)
   // Innermost last, so "why is it not on the rule I expect" names everything between here and the top.
   for i in 0 ..< min(run.rule_depth, len(run.rule_frames)) {
     f := run.rule_frames[i]
@@ -583,6 +600,35 @@ script_print_status :: proc(session: ^Session) {
     }
   }
   fmt.println("  'script stop' ends it.")
+}
+
+// WHICH RUNG CHOSE EACH TARGET, this run. The picker has always decided a TC_Stage and always thrown it
+// away, which is why a claim like "it stopped staying on packs" could only ever be a feel - there was
+// no number to disagree with. This is the old tdbg stage column rebuilt against the rule model.
+//
+// How to read it: `pack` and `density` are the two that mean the brain walked somewhere for a BETTER
+// group rather than taking what was closest. If they are near zero on a map with real packs, the
+// cluster commitment is not surviving between kills and that is the thing to go and look at.
+script_print_pick_stages :: proc(session: ^Session) {
+  total := 0
+  for n in session.pick_stage_counts {
+    total += n
+  }
+  if total == 0 {
+    return // nothing has been picked yet, and a row of zeroes is just noise
+  }
+  b := strings.builder_make(context.temp_allocator)
+  for stage in TC_Stage {
+    n := session.pick_stage_counts[stage]
+    if n == 0 {
+      continue
+    }
+    if strings.builder_len(b) > 0 {
+      strings.write_string(&b, ", ")
+    }
+    fmt.sbprintf(&b, "%s %d", tc_stage_name(stage), n)
+  }
+  fmt.printfln("  picks: %d total - %s", total, strings.to_string(b))
 }
 
 script_print_blocks :: proc(session: ^Session) {
@@ -673,7 +719,14 @@ script_cmd_selftest :: proc(session: ^Session) {
   fmt.println("=== behaviour data self-test ===")
   script_selftest_roundtrip()
   name_list_selftest()
+  waypoint_route_selftest()
+  ladder_density_selftest()
+  ladder_avoid_selftest()
+  pull_best_selftest()
   script_selftest_alert()
+  stats_selftest()
+  death_watch_selftest()
+  interaction_selftest()
   // Last, and called from here rather than chained off the end of the others, because they are the
   // sections that need the SESSION - they write and read real variables.
   script_selftest_coord(session)
@@ -1016,7 +1069,7 @@ probe_fill :: proc(spec: []Param_Spec, nums: ^[4]f64, strs: ^[2]string, blank: b
         nums[num_slot + 1] = 0
         strs[str_slot] = fmt.tprintf("@p%d", i)
       }
-    case .Str, .Names, .Mob, .Key, .Var_Name, .Choice, .Chart_Name:
+    case .Str, .Names, .Mob, .Key, .Var_Name, .Choice, .Chart_Name, .Interaction_Name:
       strs[str_slot] = blank ? "" : probe_str(i)
     }
   }
@@ -1037,7 +1090,7 @@ probe_check :: proc(what: string, spec: []Param_Spec, want_n, got_n: [4]f64, wan
         want_n[slot] != got_n[slot] ||
         want_n[slot + 1] != got_n[slot + 1] ||
         want_s[str_slot] != got_s[str_slot]
-    case .Str, .Names, .Mob, .Key, .Var_Name, .Choice, .Chart_Name:
+    case .Str, .Names, .Mob, .Key, .Var_Name, .Choice, .Chart_Name, .Interaction_Name:
       slot = str_slot
       bad = want_s[slot] != got_s[slot]
     }
@@ -1245,7 +1298,7 @@ script_selftest_meta :: proc() {
             fmt.eprintfln("  FAIL: %s: argument '%s' defaults to 0 but its help never says what 0 means", what, p.name)
             fails^ += 1
           }
-        case .Coord, .Str, .Names, .Mob, .Key, .Var_Name, .Choice, .Chart_Name:
+        case .Coord, .Str, .Names, .Mob, .Key, .Var_Name, .Choice, .Chart_Name, .Interaction_Name:
         }
       }
     }
@@ -1307,6 +1360,14 @@ script_selftest_lint :: proc() {
     checked^ += 1
     for p in script_lint(&doc) {
       if p.level == .Note {
+        continue
+      }
+      // An environmental problem is about THIS MACHINE, not about the behaviour - `tower_relog` names
+      // three interactions that only exist once you have recorded them here. Failing on those would
+      // make the suite red on every fresh checkout while saying nothing about the code, which is the
+      // fastest way to teach people to ignore it. Reported, so it is still visible, but not a failure.
+      if p.environmental {
+        fmt.printfln("  note: %s node #%d: %s", def.name, u32(p.node), p.text)
         continue
       }
       fmt.eprintfln("  FAIL: %s node #%d: %s", def.name, u32(p.node), p.text)

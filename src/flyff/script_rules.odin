@@ -70,7 +70,40 @@ Rule :: struct {
   enabled:         bool, // per-row on/off. Always true for a behaviour's own rules; the persisted
   // toggle for a global one, which is what lets globals be a second list above the behaviour's.
   fires:           int, // how many times it has taken control this run
+  // WHEN THIS RULE MAY BE ENTERED AGAIN after its DO aborted. See RULE_ABORT_BACKOFF_NS - without it a
+  // rule whose condition stays true while its steps fail immediately wins every tick forever and
+  // starves everything below it.
+  blocked_until:   i64,
+  aborts:          int, // how many times its DO has failed this run - reported by `script`
 }
+
+// How long a rule stands aside after its DO aborted.
+//
+// THE BUG THIS FIXES, because it cost three behaviours: `WHEN mob_in_range DO kill` sits above
+// `WHEN always DO patrol`. A monster can be in range (the condition is a plain proximity + name test)
+// and still not be PICKABLE - the picker also applies the reach gate, the stuck blacklist, the fence
+// and the recent-pick cooldown. So `kill` failed on the spot, the rule aborted, the list re-read, and
+// the same rule won again on the very next tick. The character stood still forever, nowhere near the
+// monster it had "noticed", and patrol never ran again.
+//
+// The general rule this restores: A RULE THAT CANNOT DO ITS JOB MUST NOT HOLD THE LIST HOSTAGE. A
+// graph got this for free - a failed step took its fail edge onward to something else. A list returns
+// to the top, so the yield has to be explicit.
+//
+// Half a second is chosen to be longer than a scan cycle (so the retry sees a genuinely new batch) and
+// short enough to be invisible when the failure was transient. It is cleared early whenever the
+// condition goes false, which is the honest signal that the situation changed.
+//
+// IT DOES NOT APPLY TO A FAILURE THAT MADE PROGRESS - see Script_Run.abort_made_progress, and this is
+// the distinction the first cut of the backoff missed. There are two different failures wearing one
+// name. "Nothing was eligible" changes nothing, so retrying immediately asks the identical question at
+// 50Hz and starves everything below: that is the livelock this constant exists to break, and the graph
+// answered it the same way with a `wait 0.3` on its idle tail. "I gave up on THAT mob" is the opposite
+// - it blacklisted the mob on its way out, so the next pick cannot return it and the pool is strictly
+// smaller. The graph wired that case straight back to the scan with no wait at all, and charging it
+// half a second is dead time after every jam, lost target and failed walk-in. Progress is what makes an
+// immediate retry safe: each one costs a candidate, so it is bounded by how many are standing there.
+RULE_ABORT_BACKOFF_NS :: i64(500_000_000)
 
 // What was suspended when a higher rule cut in. Three fields, and that is all there is to save: a rule
 // list has no loops to keep a stack for and no calls to hand variables back to, so "where was it" is a
@@ -115,6 +148,9 @@ rules_arbitrate :: proc(ctx: ^Behaviour_Context) {
     }
     if !script_condition_holds(ctx, rule.condition, &rule.condition_state) {
       rule.condition_state.latched = false // condition went away - re-arm for the next edge
+      // The situation changed, so a rule standing aside after a failure gets its turn back
+      // immediately rather than serving out the rest of the backoff.
+      rule.blocked_until = 0
       continue
     }
     if i == run.active_rule {
@@ -124,6 +160,15 @@ rules_arbitrate :: proc(ctx: ^Behaviour_Context) {
     // A level rule has no such gate - being true IS its claim to the list.
     if rule.fire_on_edge && rule.condition_state.latched {
       continue
+    }
+    // Standing aside after its DO aborted (RULE_ABORT_BACKOFF_NS). Note this is checked AFTER the
+    // condition was evaluated, never instead of it: a condition row like `kills 20` updates its own
+    // baseline as a side effect of being asked, so skipping the ask would corrupt it.
+    if rule.blocked_until != 0 {
+      if ctx.now < rule.blocked_until {
+        continue
+      }
+      rule.blocked_until = 0
     }
     if winner < 0 {
       winner = i
@@ -243,6 +288,14 @@ rules_stop_current :: proc(ctx: ^Behaviour_Context, why: string) {
 
 // Run up to <budget> steps of the active rule. Bounded because a rule
 // whose DO is all `var`/`add` would otherwise spin the 20ms watcher tick forever without yielding.
+//
+// ONE RULE TURN PER TICK, and it is deliberate rather than incidental. A rule that finishes leaves the
+// list free and the NEXT tick re-arbitrates - it is not re-read in this one. That costs a tick on the
+// hand-over (the graph, whose loop was a back-edge inside the program rather than a re-selection,
+// carried straight on through it), and the tick is the price of the list being re-read from the top
+// with fresh conditions every time rather than a rule running as fast as it can complete. Re-reading
+// in-tick was tried: it also lets `WHEN always DO <instant steps>` run sixty-four times a tick, which
+// is what the budget below is there to prevent, so a rule's cadence would stop being the tick at all.
 rules_walk :: proc(ctx: ^Behaviour_Context, budget: int) {
   run := &ctx.session.script
   for _ in 0 ..< budget {
@@ -260,9 +313,9 @@ rules_walk :: proc(ctx: ^Behaviour_Context, budget: int) {
     case .Done:
       // Rule 1 - back to the top, or to whoever this rule interrupted. Popping continues the loop
       // so a resumed rule gets its turn in the same tick rather than losing 20ms to the hand-over.
-      rules_finish_current(ctx, "done")
+      rules_finish_current(ctx, "done", aborted = false)
     case .Aborted:
-      rules_finish_current(ctx, "aborted")
+      rules_finish_current(ctx, "aborted", aborted = true)
     }
   }
 }
@@ -385,12 +438,39 @@ rule_steps_exit :: proc(ctx: ^Behaviour_Context, steps: []Script_Step, pc: int, 
   entered^ = false
 }
 
-rules_finish_current :: proc(ctx: ^Behaviour_Context, how: string) {
+rules_finish_current :: proc(ctx: ^Behaviour_Context, how: string, aborted: bool) {
   run := &ctx.session.script
   if run.active_rule < 0 {
     return
   }
   rule := &run.rules[run.active_rule]
+  if aborted {
+    // Stand aside so the rules BELOW this one get a turn - unless the failure MADE PROGRESS, in which
+    // case the retry is a different question and waiting buys nothing. See RULE_ABORT_BACKOFF_NS.
+    // Read-and-clear: the flag describes the failure that just happened and must never colour the next.
+    made_progress := run.abort_made_progress
+    run.abort_made_progress = false
+    rule.aborts += 1
+    if made_progress {
+      // Still counted as an abort - `script`'s `!N` should say a rule keeps dropping things, because it
+      // does - but it goes straight back to the top, which is what the graph's skip-and-rescan did.
+      script_trace(ctx.session, rule.id, .Step, "rule aborted: %s - retrying now (%d so far)", rule.label, rule.aborts)
+      rules_pop(ctx)
+      return
+    }
+    rule.blocked_until = ctx.now + RULE_ABORT_BACKOFF_NS
+    script_trace(
+      ctx.session,
+      rule.id,
+      .Step,
+      "rule aborted: %s - standing aside %.1fs (%d so far)",
+      rule.label,
+      f64(RULE_ABORT_BACKOFF_NS) / 1e9,
+      rule.aborts,
+    )
+    rules_pop(ctx)
+    return
+  }
   script_trace(ctx.session, rule.id, .Step, "rule %s: %s", how, rule.label)
   rules_pop(ctx)
 }
@@ -403,12 +483,27 @@ rules_finish_current :: proc(ctx: ^Behaviour_Context, how: string) {
 // watcher partition, a region build per watcher, a borrowed-watcher attach, a global-interrupt hoist,
 // an id-to-index resolve over every edge, and an entry-node search. All of it existed to make a graph
 // RUNNABLE; a list is runnable as it stands, so this is a dozen field assignments and one loop.
-rules_begin :: proc(session: ^Session, name: string, rules: [dynamic]Rule, route := "", ignore_collision := false) {
+rules_begin :: proc(session: ^Session, name: string, rules: [dynamic]Rule, route := "", ignore_collision := false, fence := "") {
   script_run_free(&session.script)
   run := &session.script
   run.rules = rules
   run.name = strings.clone(name)
   run.route = strings.clone(route)
+  // Read the route ONCE, here. A missing or empty set is not an error at this point - a behaviour may
+  // name a route it only walks under some condition, and `patrol` is the thing that gets to complain
+  // when it is actually asked to walk one that is not there.
+  if route != "" {
+    if set, ok := waypoint_read(route); ok {
+      run.route_set = set
+    }
+  }
+  run.route_stop = 0
+  run.route_pass = 0
+  run.route_attempts = 0
+  run.route_done = false
+  session.pick_stage_counts = {} // the stage tally is per-run, so `script` describes THIS run
+  clear(&session.aoe_zones) // zones from a previous run are not on the ground any more
+  rules_apply_fence(session, fence)
   // "Is this a hunt behaviour" - see hunt_steering_on. Asked once, here, rather than per pick.
   run.sidestep_chart = false
   outer: for &rule in run.rules {
@@ -474,11 +569,17 @@ script_cmd_run_rules :: proc(session: ^Session, doc: ^Behaviour_Doc) {
   rules := doc.rules
   doc.rules = nil // handed to the run; behaviour_doc_free must not take it too
   route := strings.clone(doc.route, context.temp_allocator)
+  fence := strings.clone(doc.fence, context.temp_allocator)
   ignore_collision := doc.ignore_collision
   behaviour_doc_free(doc)
-  rules_begin(session, label, rules, route, ignore_collision)
+  rules_begin(session, label, rules, route, ignore_collision, fence)
   if session.script.active {
-    fmt.printfln("script: '%s' started - %d rule(s)%s.", label, len(session.script.rules), route == "" ? "" : fmt.tprintf(", route '%s'", route))
+    fmt.printfln(
+      "script: '%s' started - %d rule(s)%s%s.",
+      label, len(session.script.rules),
+      route == "" ? "" : fmt.tprintf(", route '%s'", route),
+      fence == "" ? "" : fmt.tprintf(", fence '%s'", fence),
+    )
   }
 }
 
@@ -522,6 +623,9 @@ script_show_rules :: proc(session: ^Session, doc: ^Behaviour_Doc, src: string) {
   fmt.printfln("=== %s (%s, %d rule(s)) ===", doc.name, src, len(doc.rules))
   if doc.route != "" {
     fmt.printfln("  route: %s", doc.route)
+  }
+  if doc.fence != "" {
+    fmt.printfln("  area:  %s (restored to yours when the run ends)", doc.fence)
   }
   b := strings.builder_make(context.temp_allocator)
   for rule, i in doc.rules {
@@ -599,7 +703,12 @@ rule_row :: proc(b: ^Rule_Builder, label: string, condition: Script_Condition, f
 }
 
 // One step of the current row. Strings are cloned, the same rule builder.odin follows.
-rule_step :: proc(b: ^Rule_Builder, action: Script_Action) {
+//
+// <until> is the step's own terminator, and a long-running verb needs one that is not its rule's WHEN:
+// `aoe` finishes when the circle is empty, which a passive mob standing nearby makes never, so the
+// behaviour that wants "press until nothing is chasing me" has to say so on the STEP. The .bhv reader
+// and writer have carried `until` since the cutover; only this builder could not express it.
+rule_step :: proc(b: ^Rule_Builder, action: Script_Action, until := Script_Condition{}) {
   if len(b.rules) == 0 {
     return
   }
@@ -611,6 +720,10 @@ rule_step :: proc(b: ^Rule_Builder, action: Script_Action) {
   b.next_id += 1
   step.action.strs[0] = action.strs[0] == "" ? "" : strings.clone(action.strs[0])
   step.action.strs[1] = action.strs[1] == "" ? "" : strings.clone(action.strs[1])
+  if until.kind != .None {
+    step.until = rules_clone_condition(until)
+    step.has_until = true
+  }
   step.src = step_label(step)
   append(&b.rules[len(b.rules) - 1].steps, step)
 }
@@ -633,6 +746,8 @@ script_selftest_rules :: proc(session: ^Session) {
   order :: PREFIX + "order"
   preempt :: PREFIX + "preempt"
   latch :: PREFIX + "latch"
+  starve :: PREFIX + "starve"
+  meta :: PREFIX + "meta"
 
   written := make([dynamic]string, context.temp_allocator)
   defer {
@@ -829,9 +944,196 @@ node 22 action
   script_stop(session)
   clear(session, ALL_VARS)
 
-  // 4. THE FORMAT ROUND-TRIPS. Write what we read, read it back, and the two must render identically -
+  // 4. A RULE THAT KEEPS FAILING DOES NOT STARVE THE RULES BELOW IT.
+  //
+  // This is the regression test for the bug that made three behaviours unusable: `WHEN mob_in_range DO
+  // kill` above `WHEN always DO patrol` stalled forever, because the condition stayed true while the DO
+  // failed on the spot, so the same rule won the list on every single tick and patrol never ran again.
+  // Here rule 1 is that shape reduced to its essence - a condition that is always true and a step that
+  // always fails. Rule 2 must still get a turn. See RULE_ABORT_BACKOFF_NS.
+  script_stop(session)
+  clear(session, ALL_VARS)
+  ok = add(&written, starve, `# memscan behaviour
+desc a failing rule must not starve the one below it
+version 2
+rule 1 while
+  name always true, always fails
+  when always
+node 10 action
+  do add ru_before 1
+node 11 action
+  do fail
+rule 2 while
+  name the one that must still get a turn
+  when always
+node 20 action
+  do var ru_bottom 1
+`, &fails)
+  if !ok {
+    return
+  }
+  script_cmd_run(session, []string{starve})
+  if !session.script.active {
+    fmt.eprintfln("  FAIL: '%s' refused to start", starve)
+    return
+  }
+  for _ in 0 ..< 10 {
+    tick(session)
+  }
+  if num(session, "ru_before") == "" || num(session, "ru_before") == "0" {
+    fmt.eprintln("  FAIL: the failing rule never ran at all - the fixture proves nothing")
+    fails += 1
+  }
+  if num(session, "ru_bottom") != "1" {
+    fmt.eprintfln("  FAIL: a rule whose DO always fails STARVED the rule below it - ru_bottom is '%s'", num(session, "ru_bottom"))
+    fails += 1
+  }
+  script_stop(session)
+  clear(session, ALL_VARS)
+
+  // 5. A FAILURE THAT MADE PROGRESS DOES NOT STAND ASIDE.
+  //
+  // The backoff in 4 above is right for "nothing was eligible" - the retry asks the identical question,
+  // so it has to wait. It is wrong for "I gave up on THAT mob", because giving up blacklists the mob and
+  // the next pick cannot return it. Charging half a second for that was dead time after every jam, lost
+  // target and refused walk-in, and on a one-rule list like `auto` there was nothing below to spend it
+  // on. abort_made_progress is what `kill_give_up` sets; here it is set by hand, because the real setter
+  // needs a game client and the rule under test is the WALKER's, not the verb's.
+  //
+  // Both directions are asserted. A test that only proved the exemption would pass just as well if the
+  // backoff had been deleted outright, which is the change that brings the livelock back.
+  {
+    script_stop(session)
+    clear(session, ALL_VARS)
+    script_cmd_run(session, []string{starve})
+    if !session.script.active {
+      fmt.eprintfln("  FAIL: '%s' refused to start", starve)
+      return
+    }
+    session.script.abort_made_progress = true // what kill_give_up sets on its way out
+    tick(session) // rule 1 runs and fails
+    if session.script.rules[0].blocked_until != 0 {
+      fmt.eprintln("  FAIL: a failure that made progress stood aside anyway - the retry is delayed for nothing")
+      fails += 1
+    }
+    if session.script.abort_made_progress {
+      fmt.eprintln("  FAIL: abort_made_progress was not cleared - the NEXT failure would inherit it")
+      fails += 1
+    }
+
+    script_stop(session)
+    clear(session, ALL_VARS)
+    script_cmd_run(session, []string{starve})
+    tick(session) // the same failing rule, this time having changed nothing
+    if session.script.rules[0].blocked_until == 0 {
+      fmt.eprintln("  FAIL: a failure that changed nothing did NOT stand aside - see RULE_ABORT_BACKOFF_NS")
+      fails += 1
+    }
+    script_stop(session)
+    clear(session, ALL_VARS)
+  }
+
+  // 6. THE FORMAT ROUND-TRIPS. Write what we read, read it back, and the two must render identically -
   // the same check the graph half gets, so a rule can never lose a field across a save.
-  for name in ([?]string{order, preempt, latch}) {
+  //
+  // `meta` is here for the DOCUMENT-LEVEL fields, which had no round-trip coverage at all: every
+  // behaviour in the seeded set is a bare rule list, so route / fence / ignore_collision were being
+  // written and parsed by code nothing tested. It is never RUN - it names a route and an area that do
+  // not exist on purpose, because what is under test is the header surviving a save, not the walk.
+  //
+  // Rule 2 carries the two bits of STEP syntax the wilds behaviour leans on and nothing else covered:
+  // a `route_goto` argument (a plain string that has to survive quoting) and a NEGATED `until` row. A
+  // dropped `not` there would invert a step's exit condition silently - `aoe ... until not aggro` would
+  // become "press until something IS chasing me", i.e. forever.
+  //
+  // Rule 3 is the AoE-farm vocabulary. Three of its four arguments were added to blocks that already
+  // existed, which is the dangerous shape: `aggro` and `aoe` each grew a trailing optional slot, and a
+  // reader that stops one argument early parses the old spelling perfectly and silently drops the new
+  // one. `pull` is here for the opposite reason - it is the widest block in the catalog at two strings
+  // plus four numbers, so it is the one that would run out of slots first.
+  ok = add(&written, meta, `# memscan behaviour
+desc every document-level field, so a save cannot quietly drop one
+ignore_collision
+version 2
+route zz_selftest_route
+fence zz_selftest_fence
+rule 1 while
+  name a rule has to exist or the file will not load
+  when always
+node 10 action
+  do var ru_meta 1
+rule 2 once
+  name a route_goto step and a negated until
+  when never
+node 20 action
+  do route_goto 'zz selftest pocket'
+node 21 action
+  do aoe q 30
+  until not aggro 30
+rule 3 once
+  name the aoe-farm vocabulary, every argument filled
+  when aggro 45 12
+  when not free_mobs 3 45
+node 30 action
+  do pull f1 f2 6 18 0.75 0.25
+node 31 action
+  do aoe q 45 1
+  until not aggro 45 8
+`, &fails)
+  if !ok {
+    return
+  }
+  if doc, dok := bhv_open(meta); dok {
+    defer behaviour_doc_free(&doc)
+    if doc.route != "zz_selftest_route" {
+      fmt.eprintfln("  FAIL: the route did not survive a load - got '%s'", doc.route)
+      fails += 1
+    }
+    if doc.fence != "zz_selftest_fence" {
+      fmt.eprintfln("  FAIL: the fence did not survive a load - got '%s'", doc.fence)
+      fails += 1
+    }
+    if !doc.ignore_collision {
+      fmt.eprintln("  FAIL: ignore_collision did not survive a load")
+      fails += 1
+    }
+    // AND THAT THE WRITER EMITS THEM. The round-trip below compares the writer against ITSELF, so a
+    // field the writer drops entirely round-trips perfectly - serialize, parse and serialize again all
+    // agree that it is not there. Only reading the produced text can tell the difference, which is why
+    // these three are asserted on the string rather than left to the fixed-point check.
+    written_text := strings.builder_make(context.temp_allocator)
+    bhv_serialize(&doc, &written_text)
+    produced := strings.to_string(written_text)
+    // The negated `until` is in this list for exactly the reason spelled out above: a parser that ate
+    // the `not` would round-trip perfectly, because everything downstream would agree it was never
+    // there. Only the produced TEXT can tell.
+    for want in ([?]string{
+      "route zz_selftest_route",
+      "fence zz_selftest_fence",
+      "ignore_collision",
+      "do route_goto 'zz selftest pocket'",
+      "until not aggro 30",
+      // The AoE-farm arguments, every one of them a trailing optional slot on a block that shipped
+      // without it. Each is asserted whole - the count on `aggro` twice (in a WHEN and in an `until`,
+      // which are two different parse paths), the target flag on `aoe`, both of `free_mobs`, and all
+      // six of `pull`.
+      "when aggro 45 12",
+      "when not free_mobs 3 45",
+      "do pull f1 f2 6 18 0.75 0.25",
+      "do aoe q 45 1",
+      "until not aggro 45 8",
+    }) {
+      if !strings.contains(produced, want) {
+        fmt.eprintfln("  FAIL: the writer dropped '%s' - it is parsed but never saved", want)
+        fails += 1
+      }
+    }
+  } else {
+    fmt.eprintfln("  FAIL: '%s' would not load", meta)
+    fails += 1
+  }
+
+  for name in ([?]string{order, preempt, latch, starve, meta}) {
     doc, dok := bhv_open(name)
     if !dok {
       fmt.eprintfln("  FAIL: '%s' would not load", name)
@@ -859,8 +1161,52 @@ node 22 action
   }
 
   if fails == 0 {
-    fmt.println("  PASS: first match wins, a higher rule preempts and the lower one RESUMES, 'once' fires on the edge, a failed step aborts its rule, and rules round-trip")
+    fmt.println("  PASS: first match wins, a higher rule preempts and the lower one RESUMES, 'once' fires on the edge, a failed step aborts its rule, a rule that keeps failing does not starve the ones below it, a failure that MADE PROGRESS retries at once, and rules round-trip")
   }
+}
+
+// --- the behaviour's own fence ---------------------------------------------------------------------
+//
+// A `.bhv` may name a saved `.fence` - the area it is allowed to work in, drawn on the map exactly as a
+// route is. Applying it is SCOPED TO THE RUN: the live fence is parked and put back when the run ends,
+// so running a dungeon behaviour does not quietly redraw the area you had fenced by hand and leave it
+// that way. Same reasoning as ignore_collision being a property of the behaviour rather than a global
+// you have to remember to put back.
+//
+// The gate is what already reads it - tc_cand_skip honours fence_contains and fence_blocks_path, and
+// every verb here picks through that - so nothing else has to know this happened.
+
+@(private = "file")
+rules_apply_fence :: proc(session: ^Session, name: string) {
+  rules_restore_fence(session) // a previous run's fence is never a thing to save
+  if name == "" {
+    return
+  }
+  loaded: Fence
+  if !fence_read(&loaded, name) {
+    fence_destroy(&loaded)
+    fmt.eprintfln("script: fence '%s' not found - running without one.", name)
+    script_trace(session, 0, .Warn, "fence '%s' not found - running unfenced", name)
+    return
+  }
+  session.fence_saved = fence_clone(session.fence)
+  session.fence_from_behaviour = true
+  fence_destroy(&session.fence)
+  session.fence = loaded
+  session.fence.active = true // naming a fence IS asking for it; a saved `active 0` should not silently disarm it
+  script_trace(session, 0, .Note, "fence '%s' applied (%d shape(s))", name, len(session.fence.shapes))
+}
+
+// Put back whatever the user had. Called from script_teardown, which is the one path every ending goes
+// through, so there is no ending that leaks the behaviour's fence.
+rules_restore_fence :: proc(session: ^Session) {
+  if !session.fence_from_behaviour {
+    return
+  }
+  fence_destroy(&session.fence)
+  session.fence = session.fence_saved
+  session.fence_saved = {}
+  session.fence_from_behaviour = false
 }
 
 // --- lifetime ------------------------------------------------------------------------------------

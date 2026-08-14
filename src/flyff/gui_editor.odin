@@ -11,28 +11,43 @@ import imgui "../../lib/odin-imgui"
 // ===========================================================================
 // The behaviour editor - the authoring surface for a rule list.
 //
-// THERE WAS A CANVAS HERE. ~1,900 lines of it: a hand-rolled node graph on ImGui draw lists, with
-// Sugiyama auto-layout, bezier wires, wire hit-testing, box-select, pan and zoom. It went with the
-// graph itself - see script_rules.odin for the argument, and BACKLOG.md for the corpus measurement
-// that settled it. What is left is the half that was never about drawing: the typed argument fields,
-// the condition rows, the Problems tab, the run log. Those all edit a Script_Step and a
-// Script_Condition, which is what a rule is made of, so they carried over untouched.
+// THERE WAS A CANVAS HERE, and then there was a canvas editor's FURNITURE around a rule list. The
+// canvas went with the graph (see script_rules.odin for the argument and BACKLOG.md for the corpus
+// measurement that settled it); the furniture went in the redesign this file now holds. What the
+// furniture cost, stated plainly because it is the thing not to rebuild: every rule printed its
+// heading, a prose sentence, and then for every condition row and every step a label line, a
+// full-width field and the catalog's help paragraph under it. Four rules did not fit on screen. Beside
+// that sat a three-tab sidebar whose tabs were not siblings - a per-selection inspector, the
+// document's own settings, and the linter.
+//
+// WHAT IT IS NOW. A stack of CARDS, one per rule, in priority order. A card's headline is the name you
+// gave the rule; under it one line for the WHEN and one per step, each an icon plus the shortest true
+// phrase script_prose.odin can produce. Everything longer is a tooltip. Clicking a card expands it IN
+// PLACE into its editor - the inspector was deleted rather than moved, because a panel that edits
+// whatever you last clicked is a second place to look for the row you are already looking at. The
+// document's own facts (description, route, collision) live behind the gear, the linter behind its
+// badge, and the run log along the bottom.
 //
 // WHAT IT EDITS. A Behaviour_Doc owned by Panel_State - never session.script. The running behaviour
 // and the thing you are editing are separate on purpose: you can edit one while it runs, and
-// re-running is what picks the edit up. There is no compile step at all now; a rule's steps are a
+// re-running is what picks the edit up. There is no compile step at all; a rule's steps are a
 // numbered list, so an insert moves nothing that anything else points at.
 //
 // THE ONE THING THAT LOOKS LIKE A RULE BREAK. gui.odin's contract is that the draw phase never
 // touches `session` and issues every action as a CLI command. Saving here calls bhv_save directly.
 // That is the same call `script export` makes and it touches no session state - the behaviours
-// DIRECTORY is not session state, which is exactly why P3 already reads it from this phase (see the
-// note atop gui_behaviour.odin). Anything that does reach the session - running the behaviour,
-// stopping it - still goes through panel_enqueue. The rule is about the lock, and a file write is not
-// under it.
+// DIRECTORY is not session state, which is exactly why the browser already reads it from this phase
+// (see the note atop gui_behaviour.odin). Anything that does reach the session - running the
+// behaviour, arming it, stopping it - still goes through panel_enqueue. The rule is about the lock,
+// and a file write is not under it.
 // ===========================================================================
 
-ED_INSPECTOR_W :: f32(330)
+// Card metrics, authored at scale 1 and placed through px() like every other size in this UI.
+CARD_PAD :: f32(10) // inside padding, all four sides
+CARD_GAP :: f32(8) // between cards
+CARD_ROUND :: f32(7)
+CARD_BAR_W :: f32(4) // the left accent bar, tinted by the WHEN's category
+CARD_INDENT :: f32(26) // the WHEN / DO lines hang under the headline by this much
 
 Gui_Editor :: struct {
   open:       bool,
@@ -43,9 +58,12 @@ Gui_Editor :: struct {
   msg_at:     f64, // rl.GetTime() when it was set, so it can fade
   name_buf:   [64]u8, // the SAVE TARGET; typing a new one here is a save-as, not a rename
 
-  // `sel` is the PRIMARY selection - what the inspector edits - and `selset` is everything selected
-  // including it. Either may name a RULE or a STEP; they share the Node_Id space, and the inspector
-  // asks which it is (see gui_ed_inspector).
+  // TWO POSITIONS, and they are genuinely different questions. `open_rule` is which CARD is expanded -
+  // one at a time, because two open cards is the wall of text this redesign exists to remove. `sel` is
+  // what the Delete key would remove, and it may name a rule OR one of its steps (they share the
+  // Node_Id space). Clicking a step inside an open card moves `sel` without closing the card, which is
+  // why one field could not do both.
+  open_rule:  Node_Id,
   sel:        Node_Id,
   selset:     [dynamic]Node_Id,
 
@@ -55,15 +73,8 @@ Gui_Editor :: struct {
   undo:       [dynamic]Behaviour_Doc,
   redo:       [dynamic]Behaviour_Doc,
 
-  // Inspector text buffers. A condition is up to SCRIPT_MAX_CONDITION_ROWS ROWS and each row has two string
-  // arguments, so the layout is: [0,1] the action, then [2 ..] the cond's rows, then the until's -
-  // see ED_TEXT_CONDITION / ED_TEXT_UNTIL. Re-seeded whenever the selection or a block kind changes, or a
-  // row is added or removed; text_buffers_for_node is what detects the first two and options_revision the third.
-  text_buffers_for_node:    Node_Id,
-  text_buffers:       [ED_TEXT_BUFFERS_PER_STEP][ED_TEXT_BUFFER_SIZE]u8,
   // The RULE's own label, and the behaviour's description - the two bits of chart-level prose. Seeded
-  // when the selection or the document changes (rule_label_for / desc_buffer_for), the same trigger
-  // text_buffers uses.
+  // when the open card or the document changes (rule_label_for / desc_buffer_for).
   rule_label_buffer:    [96]u8,
   rule_label_for:       Node_Id,
   desc_buffer:          [128]u8,
@@ -87,39 +98,38 @@ Gui_Editor :: struct {
   coord_expression_field: u32,
 
 
-  // Chart options tab (gui_ed_options).
+  // TEXT BUFFERS, one ED_TEXT_BUFFERS_PER_STEP-sized window per rule's WHEN and per step, in the list's
+  // own reading order. Every string argument on screen needs a buffer of its own, and the whole list is
+  // on screen - a collapsed card draws no fields, but the open one does and its slot has to be where
+  // the indexing says it is, so the array covers every row either way.
   //
-  // The inspector gets away with one window of text buffers because it edits ONE row. The rule list
-  // draws every row at once, so every string argument ON SCREEN needs a buffer of its own - hence a
-  // grown array of ED_TEXT_BUFFERS_PER_STEP-sized windows, one per rule's WHEN and one per step.
-  //
-  // It is re-seeded from the document only when something OUTSIDE the list rewrote a row's strings
+  // It is re-seeded from the document only when something OUTSIDE a field rewrote a row's strings
   // (undo, a block-kind swap, a row added or deleted), tracked by options_revision. Re-seeding every
   // frame would be simpler and wrong: overwriting the buffer under a live ImGui text field moves the
-  // caret to the end on every keystroke. Editing here writes straight back into the step, so between
-  // those events the two are always in sync and there is nothing to re-seed.
-  tab_options:       bool, // the Options tab is selected (what the behaviour IS, not what it does)
-  options_text_buffers:          [dynamic][ED_TEXT_BUFFER_SIZE]u8,
-  options_revision:           int,
-  options_seeded_revision:        int, // the options_revision the buffers hold; starts equal, so 0 means "seed me"
-  options_seeded_step_count:        int, // window count they were seeded from
+  // caret to the end on every keystroke. Editing writes straight back into the step, so between those
+  // events the two are always in sync and there is nothing to re-seed.
+  text_buffers:              [dynamic][ED_TEXT_BUFFER_SIZE]u8,
+  options_revision:          int,
+  options_seeded_revision:   int, // the options_revision the buffers hold; starts equal, so 0 means "seed me"
+  options_seeded_step_count: int, // window count they were seeded from
 
-  // ed_params: spell the description out under each field (the rule list), or leave it in the tooltip
-  // (the inspector, which sits beside the list you are trying to read).
-  param_help_inline: bool,
+  // One-shot popup requests. Set from somewhere that is not where the popup lives - the browser's
+  // Configure... entry, the toolbar badge - and consumed by the frame that opens it. A popup's id comes
+  // off the current window's id stack, so OpenPopup has to run in the same window as BeginPopup; a
+  // boolean is how the request crosses that.
+  settings_open: bool,
+  problems_open: bool,
 
-  // Problems tab (gui_ed_problems) and the trace strip (gui_ed_trace).
-  //
-  // The problem LIST is deliberately not cached here. gui_node_editor lints once per frame into temp and
-  // passes the slice down to the things that read it - the toolbar badge and the tab. A cached list
-  // would need invalidating on every edit path, and one missed path is a panel confidently reporting
-  // problems the behaviour no longer has, which is worse than having no panel.
-  tab_problems: bool, // one-shot "select the Problems tab", set by the badge
+  // The linter's output is deliberately NOT cached here. editor_window lints once per frame into temp
+  // and passes the slice down to the two things that read it - the header badge and the popup. A cached
+  // list would need invalidating on every edit path, and one missed path is a panel confidently
+  // reporting problems the behaviour no longer has, which is worse than having no panel.
   show_notes:   bool, // notes are legitimate and numerous - hidden until asked for
   trace_open:   bool,
   trace_follow: bool, // stick to the newest row
+  trace_share:  f32,  // the run log's share of the height, dragged by the splitter
 
-  // The row a click in the trace strip or the Problems tab asked to be shown. Consumed by gui_ed_rules
+  // The row a click in the run log or the Problems popup asked to be shown. Consumed by the card list
   // on the next frame - a request rather than a scroll position, because the list is rebuilt each frame.
   scroll_to: Node_Id,
 }
@@ -138,7 +148,7 @@ gui_editor_free :: proc(ed: ^Gui_Editor) {
   delete(ed.undo)
   delete(ed.redo)
   delete(ed.selset)
-  delete(ed.options_text_buffers)
+  delete(ed.text_buffers)
   delete(ed.msg)
   ed^ = {}
 }
@@ -198,15 +208,17 @@ ed_redo :: proc(ed: ^Gui_Editor) {
   ed_after_history(ed)
 }
 
-// The document was swapped wholesale, so anything that POINTS INTO it has to be re-derived: the
-// inspector's text buffers, and any selection naming a row this version does not have.
+// The document was swapped wholesale, so anything that POINTS INTO it has to be re-derived: the text
+// buffers, and any selection or open card naming a row this version does not have.
 @(private = "file")
 ed_after_history :: proc(ed: ^Gui_Editor) {
   ed.dirty = true
-  ed.text_buffers_for_node = 0
   ed.options_revision += 1
   alive :: proc(ed: ^Gui_Editor, id: Node_Id) -> bool {
     return ed_step(ed, id) != nil || ed_rule(ed, id) != nil
+  }
+  if ed_rule(ed, ed.open_rule) == nil {
+    ed.open_rule = 0
   }
   if !alive(ed, ed.sel) {
     ed.sel = 0
@@ -231,27 +243,17 @@ ed_sel_only :: proc(ed: ^Gui_Editor, id: Node_Id) {
   }
 }
 
+// Expand <id>'s card, selecting the rule with it. Passing the card that is already open CLOSES it, so
+// the headline is one control with two states rather than a chevron beside it that does the same thing.
 @(private = "file")
-ed_sel_toggle :: proc(ed: ^Gui_Editor, id: Node_Id) {
-  for v, i in ed.selset {
-    if v == id {
-      ordered_remove(&ed.selset, i)
-      ed.sel = len(ed.selset) > 0 ? ed.selset[0] : 0
-      return
-    }
+ed_open_card :: proc(ed: ^Gui_Editor, id: Node_Id) {
+  if ed.open_rule == id {
+    ed.open_rule = 0
+    ed_sel_only(ed, 0)
+    return
   }
-  append(&ed.selset, id)
-  ed.sel = id
-}
-
-@(private = "file")
-ed_selected :: proc(ed: ^Gui_Editor, id: Node_Id) -> bool {
-  for v in ed.selset {
-    if v == id {
-      return true
-    }
-  }
-  return false
+  ed.open_rule = id
+  ed_sel_only(ed, id)
 }
 
 @(private = "file")
@@ -262,10 +264,10 @@ ed_msg :: proc(ed: ^Gui_Editor, text: string, bad: bool) {
   ed.msg_at = rl.GetTime()
 }
 
-// Open an existing chart - either kind. bhv_open resolves a saved file before an Odin behaviour, so
-// this is the same "which behaviour is this name" answer the browser and `script run` give.
-// `options` opens straight onto the Chart options tab. That is the browser's Configure... entry, and
-// it is the whole point of having the tab: tuning a chart should not require reading its graph first.
+// Open an existing behaviour. bhv_open resolves a saved file, so this is the same "which behaviour is
+// this name" answer the browser and `script run` give.
+// `options` opens straight into the behaviour SETTINGS popup. That is the browser's Configure... entry:
+// changing which route a behaviour walks should not require reading its rules first.
 gui_editor_open :: proc(ps: ^Panel_State, name: string, options := false) {
   ed := &ps.ed
   gui_editor_free(ed)
@@ -279,7 +281,7 @@ gui_editor_open :: proc(ps: ^Panel_State, name: string, options := false) {
   }
   ed.doc = doc
   ed_begin(ed, name)
-  ed.tab_options = options
+  ed.settings_open = options
 }
 
 // A blank behaviour. It exists only in memory until Save - there is no empty file to clean up if the
@@ -297,7 +299,9 @@ gui_editor_new :: proc(ps: ^Panel_State) {
     rules = make([dynamic]Rule),
   }
   ed_begin(ed, name)
-  ed.sel = ed_add_rule(ed, snapshot = false)
+  // Opened, not merely added: the first card is the whole language in one screen, and it says more
+  // expanded - a WHEN you can change and an empty DO asking to be filled - than a collapsed row would.
+  ed_open_card(ed, ed_add_rule(ed, snapshot = false))
   ed.dirty = false // the seeded rule is the empty state, not an edit to be warned about on close
   ed_msg(ed, "new behaviour - set the rule's WHEN, then add what it should DO", false)
 }
@@ -309,6 +313,8 @@ ed_begin :: proc(ed: ^Gui_Editor, name: string) {
   ed_history_clear(ed) // a different behaviour: undoing into the previous one would be nonsense
   clear(&ed.selset)
   ed.sel = 0
+  ed.open_rule = 0
+  ed.trace_share = ED_TRACE_SHARE_DEFAULT
 }
 
 gui_editor_close :: proc(ps: ^Panel_State) {
@@ -440,7 +446,7 @@ ed_defaults :: proc(spec: []Param_Spec, nums: ^[4]f64, strs: ^[2]string) {
       nums[num_slot] = 0
       nums[num_slot + 1] = 0
       strs[str_slot] = strings.clone("")
-    case .Str, .Names, .Mob, .Key, .Var_Name, .Choice, .Chart_Name:
+    case .Str, .Names, .Mob, .Key, .Var_Name, .Choice, .Chart_Name, .Interaction_Name:
       strs[str_slot] = strings.clone("")
     }
   }
@@ -460,8 +466,7 @@ ed_set_action_kind :: proc(ed: ^Gui_Editor, s: ^Script_Step, kind: Script_Action
     ed_defaults(def.params, &s.action.nums, &s.action.strs)
   }
   ed_relabel(s)
-  ed.text_buffers_for_node = 0 // the payload moved under the inspector's buffers - reseed them
-  ed_touch(ed)
+  ed_touch(ed) // bumps options_revision, which is what reseeds this row's text buffers
 }
 
 @(private = "file")
@@ -483,7 +488,6 @@ ed_set_event_kind :: proc(ed: ^Gui_Editor, s: ^Script_Step, ev: ^Script_Event, k
   // ed_params. Only a step has a caption to rebuild.
   if s != nil {
     ed_relabel(s)
-    ed.text_buffers_for_node = 0
   }
   ed_touch(ed)
 }
@@ -527,6 +531,9 @@ ed_delete_rule :: proc(ed: ^Gui_Editor, id: Node_Id, snapshot := true) {
   ordered_remove(&ed.doc.rules, index)
   if ed.sel == id {
     ed.sel = 0
+  }
+  if ed.open_rule == id {
+    ed.open_rule = 0
   }
   ed_touch(ed)
 }
@@ -723,7 +730,9 @@ ed_cat_color :: proc(cat: Block_Cat) -> imgui.Vec4 {
   return COL_TEXT_DIM
 }
 
-@(private = "file")
+// Package-visible for the same reason ed_cat_color is: a behaviour's tile in the browser is iconned by
+// its top rule's category, and a second copy of that mapping is how the tile and the card it opens
+// would drift apart.
 ed_cat_icon :: proc(cat: Block_Cat) -> rune {
   switch cat {
   case .Flow:
@@ -762,10 +771,19 @@ ed_node_icon :: proc(s: Script_Step) -> rune {
 }
 
 // ===========================================================================
-// The frame
+// The window
+//
+// Two rows of header, then the rule list, then - when it is open - the run log along the bottom with a
+// draggable splitter between them. There is no side panel: every one of the three things that used to
+// be in one is either inside the card you expanded, or behind the control that names it.
 // ===========================================================================
 
-gui_node_editor :: proc(ps: ^Panel_State, f: ^Gui_Frame) {
+// The run log's share of the height when the strip is open, before anyone drags the splitter.
+ED_TRACE_SHARE_DEFAULT :: f32(0.32)
+ED_TRACE_SHARE_MIN :: f32(0.12)
+ED_TRACE_SHARE_MAX :: f32(0.70)
+
+editor_window :: proc(ps: ^Panel_State, f: ^Gui_Frame) {
   ed := &ps.ed
   vp := imgui.GetMainViewport()
   imgui.DrawList_AddRectFilled(
@@ -783,82 +801,39 @@ gui_node_editor :: proc(ps: ^Panel_State, f: ^Gui_Frame) {
   title := fmt.ctprintf("%s%s###bhvedit", ed.doc.name == "" ? "(unnamed)" : ed.doc.name, ed.dirty ? "  *" : "")
   open := true
   if imgui.Begin(title, &open, {.NoResize, .NoMove, .NoCollapse, .NoSavedSettings, .NoDocking}) {
-    // ONCE per frame, into temp, and handed to everything that reads it - see the note on
-    // Gui_Editor.tab_problems for why this is not cached on the struct.
+    // ONCE per frame, into temp, and handed to both things that read it - the header badge and the
+    // popup behind it. See the note on Gui_Editor.show_notes for why it is not cached on the struct.
     problems := script_lint(&ed.doc)
-    gui_ed_toolbar(ps, ed, f, problems)
-    // Sized from the font rather than a constant so it still clears the text at any ui_scale. The trace
-    // strip, when open, takes a third of the height off the LIST rather than off the window - the
-    // inspector beside it keeps its full run.
-    footer := 2 * imgui.GetTextLineHeightWithSpacing() + px(6)
-    list_w := -px(ED_INSPECTOR_W) - px(8)
-    list_h := -footer
+    editor_header(ps, ed, f, problems)
+    editor_shortcuts(ed)
+
+    // The list takes what is left; the log takes its share off the BOTTOM of that, and the splitter
+    // between them moves the share. Explicit pixel heights rather than ImGui's negative-height form,
+    // because the splitter has to know the track it is dragging along.
+    avail := imgui.GetContentRegionAvail().y
+    splitter_h := px(8)
+    list_h, log_h := avail, f32(0)
     if ed.trace_open {
-      // A NEGATIVE child height means "the space available minus this", so the fraction here is the
-      // share the LOG gets, not the list. Getting that backwards gave the empty log strip more room
-      // than the behaviour it is explaining.
-      list_h = -(imgui.GetContentRegionAvail().y - footer) * 0.36
+      share := clamp(ed.trace_share, ED_TRACE_SHARE_MIN, ED_TRACE_SHARE_MAX)
+      log_h = math.round((avail - splitter_h) * share)
+      list_h = avail - splitter_h - log_h
     }
-    // The list and the strip under it are ONE group, so the inspector SameLine's against the pair
-    // rather than landing beneath the strip.
-    imgui.BeginGroup()
-    if imgui.BeginChild("##rules", {list_w, list_h}, {.Borders}) {
-      gui_ed_rules(ps, ed, f)
+    if imgui.BeginChild("##rules", {0, list_h}, {.Borders}) {
+      editor_rule_list(ed, f)
     }
     imgui.EndChild()
     if ed.trace_open {
-      if imgui.BeginChild("##trace", {list_w, -footer}, {.Borders}) {
+      editor_log_splitter(ed, splitter_h, avail - splitter_h)
+      if imgui.BeginChild("##trace", {0, log_h}, {.Borders}) {
         gui_ed_trace(ps, ed, f)
       }
       imgui.EndChild()
     }
-    imgui.EndGroup()
-    imgui.SameLine(0, px(8))
-    if imgui.BeginChild("##inspector", {0, -footer}, {.Borders}) {
-      // Two tabs over one pane. "Node" is the list's companion - whatever row you clicked, rule or
-      // step. "Options" is what the behaviour IS: its description, its route, and whether it trusts
-      // the collision gate.
-      if imgui.BeginTabBar("##edtabs") {
-        options_tab_flags: imgui.TabItemFlags
-        if ed.tab_options {
-          options_tab_flags += {.SetSelected} // a one-shot request from the browser's Configure... entry
-          ed.tab_options = false
-        }
-        // Each tab's body gets its OWN scrolling child, sized to fill what is left. Without that the
-        // outer child scrolls instead and takes the tab bar off the top of the screen with it - you
-        // scroll down to read a setting and lose the way back to the other tab.
-        if imgui.BeginTabItem("Node") {
-          if imgui.BeginChild("##nodebody", {0, 0}) {
-            gui_ed_inspector(ps, ed, f)
-          }
-          imgui.EndChild()
-          imgui.EndTabItem()
-        }
-        if imgui.BeginTabItem("Chart options", nil, options_tab_flags) {
-          gui_ed_options(ps, ed, f)
-          imgui.EndTabItem()
-        }
-        problems_tab_flags: imgui.TabItemFlags
-        if ed.tab_problems {
-          problems_tab_flags += {.SetSelected} // a one-shot request from the toolbar badge
-          ed.tab_problems = false
-        }
-        // The COUNT is in the tab label, so the tab itself is the notification - you do not have to open
-        // it to learn there is nothing to open it for.
-        errors := script_lint_count(problems, .Error)
-        warnings := script_lint_count(problems, .Warning)
-        label := errors + warnings == 0 ? "Problems" : fmt.ctprintf("Problems (%d)", errors + warnings)
-        if imgui.BeginTabItem(label, nil, problems_tab_flags) {
-          if imgui.BeginChild("##problembody", {0, 0}) {
-            gui_ed_problems(ed, problems)
-          }
-          imgui.EndChild()
-          imgui.EndTabItem()
-        }
-        imgui.EndTabBar()
-      }
-    }
-    imgui.EndChild()
+    // Both popups are opened from the header and drawn here, in the SAME window: a popup's id comes off
+    // the current window's id stack, so an OpenPopup in one window and a BeginPopup in another silently
+    // never appears (the same trap gui_fields.odin's header documents).
+    editor_settings_popup(ed)
+    editor_problems_popup(ed, problems)
   }
   imgui.End()
   if !open {
@@ -867,7 +842,36 @@ gui_node_editor :: proc(ps: ^Panel_State, f: ^Gui_Frame) {
   }
 }
 
-// --- toolbar ---------------------------------------------------------------------------------------
+// The drag handle between the rule list and the run log. An InvisibleButton IS the widget - it takes
+// the mouse and draws nothing - and the grip line over it is drawn by hand so it can light on hover
+// without a style push. `track` is the height the share is a fraction OF, so a drag moves the split by
+// the distance the mouse actually travelled.
+@(private = "file")
+editor_log_splitter :: proc(ed: ^Gui_Editor, height, track: f32) {
+  p := imgui.GetCursorScreenPos()
+  w := imgui.GetContentRegionAvail().x
+  imgui.InvisibleButton("##logsplit", {w, height})
+  hot := imgui.IsItemHovered() || imgui.IsItemActive()
+  if hot {
+    imgui.SetMouseCursor(.ResizeNS)
+  }
+  if imgui.IsItemActive() && track > 1 {
+    ed.trace_share = clamp(ed.trace_share - imgui.GetIO().MouseDelta.y / track, ED_TRACE_SHARE_MIN, ED_TRACE_SHARE_MAX)
+  }
+  // A short centred grip rather than a full-width rule: a line spanning the window reads as a border
+  // between two panels, which is the one thing it must not look like - it is a control.
+  y := math.round(p.y + height * 0.5)
+  grip := min(px(80), w * 0.25)
+  imgui.DrawList_AddLine(
+    imgui.GetWindowDrawList(),
+    {math.round(p.x + w * 0.5 - grip), y},
+    {math.round(p.x + w * 0.5 + grip), y},
+    u32_of(tint(COL_BORDER, hot ? 1.0 : 0.55)),
+    px(2),
+  )
+}
+
+// --- header ----------------------------------------------------------------------------------------
 
 // How many DISTINCT blocks in the open behaviour cannot run right now, and the first reason.
 // Deliberately NOT part of script_lint: the linter answers questions about the DOCUMENT, and "the game
@@ -918,7 +922,7 @@ ed_run_blockers :: proc(ed: ^Gui_Editor, f: ^Gui_Frame) -> (count: int, first_wh
 }
 
 @(private = "file")
-gui_ed_toolbar :: proc(ps: ^Panel_State, ed: ^Gui_Editor, f: ^Gui_Frame, problems: []Chart_Problem) {
+editor_header :: proc(ps: ^Panel_State, ed: ^Gui_Editor, f: ^Gui_Frame, problems: []Chart_Problem) {
   running := f.script_active && f.script_name == ed.doc.name
 
   imgui.SetNextItemWidth(px(190))
@@ -932,7 +936,15 @@ gui_ed_toolbar :: proc(ps: ^Panel_State, ed: ^Gui_Editor, f: ^Gui_Frame, problem
   // "read the list every tick" has no end condition - and every list is armable, so neither question
   // has two answers to pick between any more.
 
+  // What the BEHAVIOUR is, rather than what it does: description, route, collision. One button, because
+  // three settings that belong to the document and to no rule in particular do not earn a permanent
+  // panel next to the rules they are not part of.
   imgui.SameLine(0, px(12))
+  if gui_icon_button("edsettings", ICON_SETTINGS, false, "Behaviour settings - description, route, collision") {
+    imgui.OpenPopup("##edsettings")
+  }
+
+  imgui.SameLine(0, px(6))
   can_save := bhv_name_ok(name) && len(ed.doc.rules) > 0
   if !can_save {
     imgui.BeginDisabled()
@@ -979,7 +991,7 @@ gui_ed_toolbar :: proc(ps: ^Panel_State, ed: ^Gui_Editor, f: ^Gui_Frame, problem
         panel_enqueue(ps, "script resume")
       }
     } else {
-      if gui_icon_button("edpause", ICON_PAUSE, false, "Pause - freezes the whole machine, interrupts included  ('script pause')") {
+      if gui_icon_button("edpause", ICON_PAUSE, false, "Pause - freezes the whole machine, always-on behaviours included  ('script pause')") {
         panel_enqueue(ps, "script pause")
       }
     }
@@ -1067,73 +1079,100 @@ gui_ed_toolbar :: proc(ps: ^Panel_State, ed: ^Gui_Editor, f: ^Gui_Frame, problem
     imgui.EndPopup()
   }
 
-  imgui.SameLine(0, px(6))
-  // The rule count stays on the controls row: it is two words, it is always true, and it is about the
-  // buttons next to it. Anything longer goes in the banner below - see ed_status_banner.
   imgui.SameLine(0, px(12))
-  imgui.PushStyleColorImVec4(.Text, COL_TEXT_DIM)
-  imgui.TextUnformatted(fmt.ctprintf("%d rule%s", len(ed.doc.rules), len(ed.doc.rules) == 1 ? "" : "s"))
-  imgui.PopStyleColor(1)
+  gui_icon_button("edhelp", ICON_HELP, false, ED_HOW_IT_READS) // hover-only: the tooltip IS the button
 
-  // The BADGE. A count you have to open a tab to find is a count nobody finds, and "it's hard to tell
-  // what's wrong with a chart" was the complaint - so the answer has to be visible from the list.
-  // Silent when the chart is clean: a permanent green "0 problems" trains you to stop reading the spot.
-  if errors := script_lint_count(problems, .Error); errors + script_lint_count(problems, .Warning) > 0 {
-    warnings := script_lint_count(problems, .Warning)
-    imgui.SameLine(0, px(12))
-    imgui.PushStyleColorImVec4(.Text, errors > 0 ? COL_BAD : COL_WARN)
-    text: cstring
-    switch {
-    case errors > 0 && warnings > 0:
-      text = fmt.ctprintf("%d error%s, %d warning%s", errors, errors == 1 ? "" : "s", warnings, warnings == 1 ? "" : "s")
-    case errors > 0:
-      text = fmt.ctprintf("%d error%s", errors, errors == 1 ? "" : "s")
-    case:
-      text = fmt.ctprintf("%d warning%s", warnings, warnings == 1 ? "" : "s")
-    }
-    if imgui.SmallButton(text) {
-      ed.tab_problems = true
-    }
-    imgui.PopStyleColor(1)
-    if imgui.IsItemHovered() {
-      imgui.SetTooltip("Click for the Problems list - every row jumps to its node.")
-    }
-  }
-
-  ed_status_banner(ed, running)
-
-  // The ARM row. Shown for EVERY behaviour now: arming one puts its rules above whatever is running,
-  // and there is no separate kind of document that is allowed to be armed. It used to be gated on the
-  // document containing a watcher node, which was the shape a "watcher-only" file had.
+  // ALWAYS ON, right-aligned on its own end of the row. It is not an edit - it is what this behaviour
+  // does when you are not looking at it - so it sits apart from the buttons that change the document.
+  //
+  // One toggle where there used to be a button and a sentence beside it. The label names the THING and
+  // the fill names the state, which is the contract every other toggle in this UI already keeps; the
+  // sentence the pair used to spell out is the tooltip.
+  armed := armed_watcher_enabled_in_frame(f, ed.doc.name)
   if len(ed.doc.rules) > 0 {
-    on := armed_watcher_enabled_in_frame(f, ed.doc.name)
-    if on {
-      if imgui.Button("Stop watching", {px(130), 0}) {
-        panel_enqueue(ps, fmt.tprintf("interrupt off %s", ed.doc.name))
-      }
-      imgui.SameLine(0, px(8))
-      imgui.PushStyleColorImVec4(.Text, COL_OK)
-      imgui.TextUnformatted("ALWAYS WATCHING - these rules are read above whatever else is running")
-      imgui.PopStyleColor(1)
-    } else {
-      // Arming reads the FILE, so an unsaved edit would arm something other than what is on screen.
-      dis := ed.dirty || !bhv_exists(ed.doc.name)
-      if dis {
-        imgui.BeginDisabled()
-      }
-      if imgui.Button("Always watch", {px(130), 0}) {
-        panel_enqueue(ps, fmt.tprintf("interrupt on %s", ed.doc.name))
-      }
-      if dis {
-        imgui.EndDisabled()
-      }
-      imgui.SameLine(0, px(8))
-      imgui.PushStyleColorImVec4(.Text, COL_TEXT_DIM)
-      imgui.TextUnformatted(dis ? "runs only when you start it - save it first to arm it" : "runs only when you start it")
-      imgui.PopStyleColor(1)
+    // Arming reads the FILE, so an unsaved edit would arm something other than what is on screen.
+    blocked := !armed && (ed.dirty || !bhv_exists(ed.doc.name))
+    label := cstring("Always on")
+    imgui.SameLine(0, 0)
+    imgui.SetCursorPosX(imgui.GetCursorPosX() + imgui.GetContentRegionAvail().x - gui_text_button_w(label, 14))
+    if blocked {
+      imgui.BeginDisabled()
+    }
+    tip := armed \
+    ? cstring("ON: these rules are read above whatever else is running, even when nothing is running. Click to stop.") \
+    : (blocked \
+      ? cstring("Save it first. Arming reads the FILE, so an unsaved edit would arm something other than what is on screen.") \
+      : cstring("OFF: it runs only when you start it. Turn this on and its rules are read above whatever else is running, even when nothing is."))
+    if gui_text_button("edarm", label, ICON_BTN, 14, armed, tip, COL_OK) {
+      panel_enqueue(ps, fmt.tprintf("alwayson %s %s", armed ? "off" : "on", ed.doc.name))
+    }
+    if blocked {
+      imgui.EndDisabled()
     }
   }
+
+  editor_context_strip(ed, f, problems, armed)
+  ed_status_banner(ed, running)
   imgui.Separator()
+}
+
+// How a rule list is read, in the one place it is still spelled out. It used to be a paragraph at the
+// top of the list, above the rules, permanently - which is the shape of a thing you read once and then
+// scroll past forever. On a hover it costs nothing and it is still there the day you need it.
+ED_HOW_IT_READS ::
+  "Every tick the list is read from the top and the FIRST rule whose WHEN holds runs its steps.\n\n" +
+  "A rule higher in the list interrupts one lower down, and the lower one resumes where it was. " +
+  "So the ORDER is what decides urgency - move a rule up to make it more important."
+
+// ROW TWO: what the document IS, as chips, plus the linter's verdict on the far end. Dim, one line, and
+// every chip is a way into the thing it names - which is what earns them the row a paragraph used to
+// have.
+@(private = "file")
+editor_context_strip :: proc(ed: ^Gui_Editor, f: ^Gui_Frame, problems: []Chart_Problem, armed: bool) {
+  imgui.Dummy({0, px(2)})
+  rules := fmt.ctprintf("%d rule%s", len(ed.doc.rules), len(ed.doc.rules) == 1 ? "" : "s")
+  if gui_chip("edcrules", rules, COL_TEXT_DIM, false, "How many rules this behaviour has. Position is urgency: the first one whose WHEN holds is the one that runs.") {
+    ed.open_rule = 0 // collapse everything: the count is about the list as a whole
+  }
+
+  imgui.SameLine(0, px(6))
+  route := ed.doc.route == "" ? cstring("no route") : fmt.ctprintf("route %s", ed.doc.route)
+  if gui_chip("edcroute", route, ed.doc.route == "" ? COL_TEXT_DIM : COL_ACCENT, ed.doc.route != "", "The waypoint set a 'patrol' step walks. Click to change it.") {
+    ed.settings_open = true
+  }
+
+  if ed.doc.ignore_collision {
+    imgui.SameLine(0, px(6))
+    if gui_chip("edccoll", "collision off", COL_WARN, true, "This behaviour picks and approaches monsters without checking the path is clear. Click to change it.") {
+      ed.settings_open = true
+    }
+  }
+  if armed {
+    imgui.SameLine(0, px(6))
+    gui_chip("edcarm", "always on", COL_OK, true, "Armed: its rules are read above whatever else is running.")
+  }
+
+  // THE LINT BADGE, right-aligned. Silent when the behaviour is clean - a permanent green "0 problems"
+  // trains you to stop reading the spot, and then the day it says something you do not see it.
+  errors := script_lint_count(problems, .Error)
+  warnings := script_lint_count(problems, .Warning)
+  if errors + warnings == 0 {
+    return
+  }
+  text: cstring
+  switch {
+  case errors > 0 && warnings > 0:
+    text = fmt.ctprintf("%d error%s, %d warning%s", errors, errors == 1 ? "" : "s", warnings, warnings == 1 ? "" : "s")
+  case errors > 0:
+    text = fmt.ctprintf("%d error%s", errors, errors == 1 ? "" : "s")
+  case:
+    text = fmt.ctprintf("%d warning%s", warnings, warnings == 1 ? "" : "s")
+  }
+  imgui.SameLine(0, 0)
+  imgui.SetCursorPosX(imgui.GetCursorPosX() + imgui.GetContentRegionAvail().x - gui_chip_w(text))
+  if gui_chip("edcproblems", text, errors > 0 ? COL_BAD : COL_WARN, true, "What the linter found. Every row jumps to the rule it is about.") {
+    ed.problems_open = true
+  }
 }
 
 // One line of standing status - the save result, or a warning that is true right now - as a tinted
@@ -1215,9 +1254,9 @@ ed_save :: proc(ps: ^Panel_State, ed: ^Gui_Editor) -> bool {
   warnings := script_lint_count(problems, .Warning)
   switch {
   case errors > 0:
-    ed_msg(ed, fmt.tprintf("saved %s.bhv - %d problem(s) to fix, see the Problems tab", name, errors + warnings), true)
+    ed_msg(ed, fmt.tprintf("saved %s.bhv - %d problem(s) to fix, see the badge above", name, errors + warnings), true)
   case warnings > 0:
-    ed_msg(ed, fmt.tprintf("saved %s.bhv - %d warning(s), see the Problems tab", name, warnings), true)
+    ed_msg(ed, fmt.tprintf("saved %s.bhv - %d warning(s), see the badge above", name, warnings), true)
   case:
     ed_msg(ed, fmt.tprintf("saved %s.bhv", name), false)
   }
@@ -1230,130 +1269,523 @@ ED_TEXT_CONDITION :: 2
 ED_TEXT_UNTIL :: ED_TEXT_CONDITION + SCRIPT_MAX_CONDITION_ROWS * 2
 ED_TEXT_BUFFERS_PER_STEP :: ED_TEXT_UNTIL + SCRIPT_MAX_CONDITION_ROWS * 2
 
-// --- inspector ---------------------------------------------------------------------------------------
-//
-// Edits whatever is selected, and the selection can be a RULE or a STEP - they share the Node_Id
-// space, so the panel asks which it is and draws the matching form. A rule's form is its label, its
-// WHEN and how it fires; a step's is its block and that block's arguments.
-
+// One text buffer per string argument per row, because every row of the list is on screen. See the
+// comment on Gui_Editor.text_buffers for why this is re-seeded on a revision counter, not per frame.
 @(private = "file")
-gui_ed_inspector :: proc(ps: ^Panel_State, ed: ^Gui_Editor, f: ^Gui_Frame) {
-  if rule := ed_rule(ed, ed.sel); rule != nil {
-    gui_ed_rule_inspector(ed, rule, f)
+ed_seed_text_buffers :: proc(ed: ^Gui_Editor) {
+  // Rules contribute one WINDOW per rule (its WHEN) plus one per step of its DO, laid out in the same
+  // flat array and in the same reading order. Counting them the same way it indexes them is what keeps
+  // the stride honest - getting those two out of step is the bug this seeding already carries a comment
+  // about (a stride of 6 against a seed of 18 showed every row its neighbour's arguments).
+  count := ed_slot_count(ed)
+  need := count * ED_TEXT_BUFFERS_PER_STEP
+  if ed.options_seeded_revision == ed.options_revision && ed.options_seeded_step_count == count && len(ed.text_buffers) == need {
     return
   }
-  s := ed_step(ed, ed.sel)
-  if s == nil {
-    imgui.PushStyleColorImVec4(.Text, COL_TEXT_DIM)
-    imgui.TextUnformatted("Nothing selected.")
-    imgui.Dummy({0, px(6)})
-    imgui.TextWrapped("A behaviour is an ordered list of rules. Every tick the list is read from the top and the FIRST rule whose WHEN holds runs its steps.")
-    imgui.Dummy({0, px(6)})
-    imgui.TextWrapped("A rule higher in the list interrupts one lower down, and the lower one resumes where it was - so the order is what decides urgency.")
-    imgui.Dummy({0, px(8)})
-    imgui.TextUnformatted("Click a rule or a step to edit it.")
-    imgui.Dummy({0, px(6)})
-    imgui.TextUnformatted("Ctrl+Z / Ctrl+Y   undo / redo")
-    imgui.TextUnformatted("Del               delete what is selected")
-    imgui.PopStyleColor(1)
-    return
-  }
-
-  if ed.text_buffers_for_node != s.id {
-    ed_seed_buffers(ed, s)
-  }
-
-  imgui.PushStyleColorImVec4(.Text, ed_node_color(s^))
-  imgui.TextUnformatted(fmt.ctprintf("%s  #%d", block_title(s^), u32(s.id)))
-  imgui.PopStyleColor(1)
-  imgui.PushStyleColorImVec4(.Text, COL_TEXT_DIM)
-  // Category and catalog spelling on one line, then the machine form. The spelling is kept visible
-  // because every UI action is issued as the command you would type - hiding it would make the editor
-  // and the REPL feel like two different tools.
-  imgui.TextUnformatted(fmt.ctprintf("%s  -  %s", BLOCK_CAT_NAMES[block_cat(s^)], block_name(s^)))
-  imgui.TextUnformatted(fmt.ctprintf("%s", s.src))
-  imgui.PopStyleColor(1)
-  imgui.Separator()
-
-  // The two shapes a step can be. Interchangeable in one click rather than delete-and-recreate,
-  // because they hold the same kind of payload and differ only in what is done with it.
-  imgui.TextUnformatted("kind")
-  imgui.SetNextItemWidth(-1)
-  if imgui.BeginCombo("##edop", fmt.ctprintf("%s", BHV_OP_NAMES[s.op])) {
-    ed_op_choice(ed, s, .Action, "action - do something")
-    ed_op_choice(ed, s, .Wait_For, "wait_for - stay on this step until the condition holds")
-    imgui.EndCombo()
-  }
-  imgui.Dummy({0, px(4)})
-
-  switch s.op {
-  case .Wait_For:
-    imgui.SeparatorText("condition")
-    ed_condition_editor(ed, s, &s.condition, f, "cond", ed.text_buffers[ED_TEXT_CONDITION:ED_TEXT_UNTIL])
-  case .Action:
-    imgui.SeparatorText("block")
-    ed_action_editor(ed, s, f, ed.text_buffers[0:2])
-    // A long-running action can end early. Only an action: a wait_for IS its condition.
-    imgui.SeparatorText("until (optional early-out)")
-    has := s.has_until
-    if imgui.Checkbox("end this block early when...##eduntil", &has) {
-      ed_snapshot(ed)
-      s.has_until = has
-      if has && s.until.kind == .None {
-        ed_set_event_kind(ed, s, &s.until, .Always)
-      }
-      ed_relabel(s)
-      ed.dirty = true
-    }
-    if s.has_until {
-      ed_condition_editor(ed, s, &s.until, f, "until", ed.text_buffers[ED_TEXT_UNTIL:ED_TEXT_BUFFERS_PER_STEP])
+  resize(&ed.text_buffers, need)
+  slot := 0
+  for &rule in ed.doc.rules {
+    ed_seed_condition_text_buffers(ed_slot(ed, slot), rule.condition)
+    slot += 1
+    for s in rule.steps {
+      ed_seed_step_text_buffers(ed_slot(ed, slot), s)
+      slot += 1
     }
   }
-
-  imgui.Dummy({0, px(8)})
-  // Where it sits in ITS OWN rule. A step cannot move to a different rule - it belongs to the
-  // condition that selects it - so there is no target to offer, only up and down.
-  if _, index := ed_step_home(ed, s.id); index >= 0 {
-    imgui.SeparatorText("order")
-    if imgui.Button("Move up", {-1, 0}) {
-      ed_move_step(ed, s.id, -1)
-    }
-    imgui.Dummy({0, px(4)})
-    if imgui.Button("Move down", {-1, 0}) {
-      ed_move_step(ed, s.id, 1)
-    }
-    if imgui.IsItemHovered() {
-      imgui.SetTooltip("Steps run in order, and one that fails stops the rest of this rule.")
-    }
-  }
-
-  imgui.Dummy({0, px(8)})
-  imgui.PushStyleColorImVec4(.Button, tint(COL_BAD, 0.25))
-  if imgui.Button("Delete step", {-1, 0}) {
-    ed_delete_step(ed, ed.sel)
-  }
-  imgui.PopStyleColor(1)
+  ed.options_seeded_revision = ed.options_revision
+  ed.options_seeded_step_count = count
 }
 
-// The RULE form: what selects it, whether it fires once or runs while true, and where it sits.
+// One row's window into the flat buffer array. Bounds-checked and returning nil past the end rather
+// than slicing blind: the seeding runs before the list draws, but a structural edit deferred to the
+// end of a frame means the list can walk one more row than the array was sized for.
 @(private = "file")
-gui_ed_rule_inspector :: proc(ed: ^Gui_Editor, rule: ^Rule, f: ^Gui_Frame) {
-  index := ed_rule_index(ed, rule.id)
-  imgui.PushStyleColorImVec4(.Text, COL_ACCENT)
-  imgui.TextUnformatted(fmt.ctprintf("Rule %d of %d  #%d", index + 1, len(ed.doc.rules), u32(rule.id)))
+ed_slot :: proc(ed: ^Gui_Editor, slot: int) -> [][ED_TEXT_BUFFER_SIZE]u8 {
+  b := slot * ED_TEXT_BUFFERS_PER_STEP
+  if b < 0 || b + ED_TEXT_BUFFERS_PER_STEP > len(ed.text_buffers) {
+    return nil
+  }
+  return ed.text_buffers[b:b + ED_TEXT_BUFFERS_PER_STEP]
+}
+
+// How many text-buffer windows this document needs. ONE definition, used by the seeding above and by
+// the indexing in the card list - see the stride note there.
+@(private = "file")
+ed_slot_count :: proc(ed: ^Gui_Editor) -> int {
+  n := 0
+  for rule in ed.doc.rules {
+    n += 1 + len(rule.steps) // the WHEN, then each step of the DO
+  }
+  return n
+}
+
+// ===========================================================================
+// The rule list
+// ===========================================================================
+//
+// One CARD per rule, top to bottom, in priority order. A card is the name you gave the rule, then one
+// line for its WHEN and one for each step of its DO - each an icon plus the shortest true phrase
+// script_prose.odin can produce, clipped to the room there is and readable in full on hover. Click a
+// card and it expands IN PLACE into the editors; click it again and it closes. One open at a time,
+// because two is the wall of text this replaced.
+//
+// The expanded form is built out of the SAME widgets a step's arguments always used
+// (ed_condition_editor, ed_action_editor, ed_params). That is not reuse for its own sake: a rule's WHEN
+// is a Script_Condition and a rule's step is a Script_Step, so any widget that could edit one before
+// can edit one now. What changed is the container, and only the container.
+
+ED_ROW_BTN :: f32(22) // the small square buttons that live on a card's row, not on the toolbar
+ED_ROW_ICON :: f32(18) // the icon gutter on a summary line
+
+// A structural edit, held until the walk over ed.doc.rules is over. Adding or deleting a row
+// re-allocates the array, and doing that mid-walk would leave the `for &rule` loop holding a pointer
+// into freed memory - the same reason the browser honours its open request after its list ends.
+@(private = "file")
+Editor_Edit :: struct {
+  add_rule:       bool,
+  add_step_to:    Node_Id,
+  duplicate_rule: Node_Id,
+  delete_rule:    Node_Id,
+  delete_step:    Node_Id,
+  move_rule:      Node_Id,
+  rule_delta:     int,
+  move_step:      Node_Id,
+  step_delta:     int,
+}
+
+@(private = "file")
+editor_rule_list :: proc(ed: ^Gui_Editor, f: ^Gui_Frame) {
+  ed_seed_text_buffers(ed)
+  if len(ed.doc.rules) == 0 {
+    editor_empty_state(ed)
+    return
+  }
+  running := f.script_active && f.script_name == ed.doc.name
+  edit: Editor_Edit
+
+  // ONE channel split for the whole list rather than one per card. A card's fill has to land BEHIND
+  // text that has already been submitted, and an ImGui draw list is append-only, so the background goes
+  // to channel 0 and everything else to channel 1. The hard rule is that the merge always runs - an
+  // unmerged split leaks into whatever draws next - which is why it is here and not inside the card.
+  dl := imgui.GetWindowDrawList()
+  imgui.DrawList_ChannelsSplit(dl, 2)
+  imgui.DrawList_ChannelsSetCurrent(dl, 1)
+
+  slot := 0
+  for &rule, index in ed.doc.rules {
+    imgui.PushIDInt(i32(index))
+    editor_rule_card(ed, f, &rule, index, slot, &edit, dl, running)
+    imgui.PopID()
+    slot += 1 + len(rule.steps) // the WHEN, then each step of the DO - see ed_slot_count
+    imgui.Dummy({0, px(CARD_GAP)})
+  }
+
+  imgui.DrawList_ChannelsMerge(dl)
+
+  if imgui.Button("+ rule", {px(140), 0}) {
+    edit.add_rule = true
+  }
+  if imgui.IsItemHovered() {
+    imgui.SetTooltip("Add a rule at the BOTTOM of the list. Move it up to make it more urgent than the ones above it.")
+  }
+  imgui.Dummy({0, px(8)})
+  editor_apply(ed, edit)
+}
+
+// A behaviour with nothing in it yet. It is the one screen with room to say what the thing IS, so it
+// does - once, where it cannot be in the way of anything.
+@(private = "file")
+editor_empty_state :: proc(ed: ^Gui_Editor) {
+  imgui.Dummy({0, px(16)})
+  imgui.PushStyleColorImVec4(.Text, COL_TEXT)
+  imgui.TextUnformatted("No rules yet.")
   imgui.PopStyleColor(1)
   imgui.PushStyleColorImVec4(.Text, COL_TEXT_DIM)
-  imgui.TextWrapped("%s", fmt.ctprintf("%s", condition_title(rule.condition)))
+  imgui.Dummy({0, px(6)})
+  imgui.TextWrapped("A rule is one WHEN and what to DO about it. %s", ED_HOW_IT_READS)
   imgui.PopStyleColor(1)
-  imgui.Separator()
+  imgui.Dummy({0, px(12)})
+  if imgui.Button("+ rule", {px(140), 0}) {
+    ed_open_card(ed, ed_add_rule(ed))
+  }
+}
 
-  imgui.SeparatorText("name")
+// The deferred edits, now that nothing holds a pointer into the arrays. One per frame is enough: every
+// one of these is a click, and two of them cannot happen in the same frame.
+@(private = "file")
+editor_apply :: proc(ed: ^Gui_Editor, edit: Editor_Edit) {
+  switch {
+  case edit.add_rule:
+    ed_open_card(ed, ed_add_rule(ed))
+  case edit.add_step_to != 0:
+    // Selected as it is created: a new step is `action` with no block chosen, and picking one is the
+    // next thing you have to do, so the picker had better be the thing under the cursor.
+    if id := ed_add_step(ed, edit.add_step_to, .Action); id != 0 {
+      ed_sel_only(ed, id)
+    }
+  case edit.duplicate_rule != 0:
+    if id := ed_duplicate_rule(ed, edit.duplicate_rule); id != 0 {
+      ed_open_card(ed, id)
+    }
+  case edit.delete_rule != 0:
+    ed_delete_rule(ed, edit.delete_rule)
+  case edit.delete_step != 0:
+    ed_delete_step(ed, edit.delete_step)
+  case edit.move_rule != 0:
+    ed_move_rule(ed, edit.move_rule, edit.rule_delta)
+  case edit.move_step != 0:
+    ed_move_step(ed, edit.move_step, edit.step_delta)
+  }
+}
+
+// A copy of <id>, directly under it.
+@(private = "file")
+ed_duplicate_rule :: proc(ed: ^Gui_Editor, id: Node_Id) -> Node_Id {
+  index := ed_rule_index(ed, id)
+  if index < 0 {
+    return 0
+  }
+  ed_snapshot(ed)
+  twin := rule_clone(ed.doc.rules[index])
+  // FRESH IDS. A clone carries every one of the original's, and a Node_Id is IDENTITY here - the trace
+  // ring, the linter and the selection all address rows by it, and two rows answering to the same
+  // number is the one thing none of them can cope with.
+  next := ed_next_id(ed)
+  twin.id = next
+  next += 1
+  for &s in twin.steps {
+    s.id = next
+    next += 1
+  }
+  twin.fires = 0
+  inject_at(&ed.doc.rules, index + 1, twin)
+  ed_touch(ed)
+  return twin.id
+}
+
+// ONE CARD.
+//
+// Drawn as a group so its extent can be measured after the fact, then filled from channel 0 - see the
+// split in editor_rule_list. The fill is a tint of the WHEN's category colour, which is the same signal
+// the icons carry: one glance should say "this rule is about being attacked" before any word is read.
+@(private = "file")
+editor_rule_card :: proc(
+  ed: ^Gui_Editor,
+  f: ^Gui_Frame,
+  rule: ^Rule,
+  index, slot: int,
+  edit: ^Editor_Edit,
+  dl: ^imgui.DrawList,
+  running: bool,
+) {
+  expanded := ed.open_rule == rule.id
+  // Which rule has control, positionally - Gui_Frame.rules mirrors the RUNNING list in order, and the
+  // gate above (same name) is what makes that comparison mean anything. The step marker below uses
+  // script_node instead, which is an identity and needs no such assumption.
+  live := running && index < f.rule_count && f.rules[index].live
+  accent := ed_cat_color(event_cat(rule.condition.first_row))
+
+  pad := px(CARD_PAD)
+  avail := imgui.GetContentRegionAvail().x
+  p0 := imgui.GetCursorScreenPos()
+
+  // A rule that is turned off is drawn faded WHOLE rather than badged: "this one is skipped" is a fact
+  // about the card, and a card you can still read at half strength says it without spending a word.
+  faded := !rule.enabled
+  if faded {
+    imgui.PushStyleVar(.Alpha, imgui.GetStyle().Alpha * 0.45)
+  }
+
+  imgui.BeginGroup()
+  imgui.Dummy({0, pad * 0.6})
+  imgui.Indent(pad)
+
+  editor_card_header(ed, rule, index, expanded, live, accent, avail - pad * 2, edit)
+  // A click in the run log or the Problems popup asked for this row. Honoured after the header is
+  // submitted, because SetScrollHereY works off the item just drawn.
+  if ed.scroll_to != 0 && ed.scroll_to == rule.id {
+    imgui.SetScrollHereY(0.2)
+    ed.scroll_to = 0
+  }
+
+  imgui.Indent(px(CARD_INDENT) - pad)
+  if expanded {
+    editor_rule_body(ed, f, rule, slot, edit)
+  } else {
+    editor_card_summary(ed, f, rule, running)
+  }
+  imgui.Unindent(px(CARD_INDENT) - pad)
+
+  imgui.Unindent(pad)
+  imgui.Dummy({0, pad * 0.6})
+  imgui.EndGroup()
+  if faded {
+    imgui.PopStyleVar(1)
+  }
+
+  // --- the card's own pixels, behind everything above.
+  //
+  // Faded by hand rather than by the style var: PushStyleVar(.Alpha) is popped by now, and it only ever
+  // reached ImGui's own widgets anyway - a hand-drawn rect on the draw list never sees it. So an "off"
+  // card would have kept full-strength chrome around half-strength contents.
+  dim := faded ? f32(0.45) : f32(1)
+  p1 := imgui.Vec2{p0.x + avail, imgui.GetItemRectMax().y}
+  imgui.DrawList_ChannelsSetCurrent(dl, 0)
+  fill := expanded ? tint(accent, 0.10) : tint(COL_TRACK, 0.75)
+  imgui.DrawList_AddRectFilled(dl, p0, p1, u32_of(tint(fill, dim)), px(CARD_ROUND))
+  border := live ? COL_ACCENT : (expanded ? tint(accent, 0.55) : COL_BORDER)
+  imgui.DrawList_AddRect(dl, p0, p1, u32_of(tint(border, dim)), px(CARD_ROUND), {}, live ? px(2) : px(1))
+  // The accent bar, clipped to the card's rounding by sitting a hair inside it.
+  imgui.DrawList_AddRectFilled(
+    dl,
+    {p0.x + px(1), p0.y + px(3)},
+    {p0.x + px(1) + px(CARD_BAR_W), p1.y - px(3)},
+    u32_of(tint(accent, 0.9 * dim)),
+    px(CARD_BAR_W) * 0.5,
+  )
+  imgui.DrawList_ChannelsSetCurrent(dl, 1)
+}
+
+// The headline row: the ordinal, the rule's own name, and the controls that act on the rule as a whole.
+// Everything on it is right-aligned against a hit area sized to what is left, so the name can be as
+// long as it likes without ever pushing a button off the card.
+@(private = "file")
+editor_card_header :: proc(
+  ed: ^Gui_Editor,
+  rule: ^Rule,
+  index: int,
+  expanded, live: bool,
+  accent: imgui.Vec4,
+  row_w: f32,
+  edit: ^Editor_Edit,
+) {
+  once_label := cstring("once")
+  while_label := cstring("while")
+  btn := px(ED_ROW_BTN)
+  controls_w := gui_chip_w(once_label) + gui_chip_w(while_label) + btn * 3 + px(4) + px(14) + px(4) * 2
+  head_h := max(gui_chip_h(), btn)
+  head_w := max(px(60), row_w - controls_w - px(8))
+
+  hp := imgui.GetCursorScreenPos()
+  if imgui.InvisibleButton("##head", {head_w, head_h}) {
+    ed_open_card(ed, rule.id)
+  }
+  hot := imgui.IsItemHovered()
+  if hot {
+    imgui.SetTooltip("%s", expanded ? cstring("Close this rule") : cstring("Open this rule - its name, what selects it, and what it does"))
+  }
+
+  // The ordinal, in a disc. Position IS urgency in this model, so the number is not decoration - it is
+  // the one property of a rule you cannot read off its own contents. The disc goes solid accent while
+  // this rule HAS THE TICK, which is the cheapest possible answer to "why is it doing that".
+  dl := imgui.GetWindowDrawList()
+  r := math.round(head_h * 0.42)
+  cx, cy := hp.x + r, hp.y + head_h * 0.5
+  disc := live ? COL_ACCENT : accent
+  imgui.DrawList_AddCircleFilled(dl, {cx, cy}, r, u32_of(tint(disc, live ? 0.95 : (hot ? 0.42 : 0.28))))
+  ordinal := fmt.ctprintf("%d", index + 1)
+  osz := imgui.CalcTextSize(ordinal)
+  imgui.DrawList_AddText(dl, {math.round(cx - osz.x * 0.5), math.round(cy - osz.y * 0.5)}, u32_of(live ? COL_SURFACE : accent), ordinal)
+
+  tx := cx + r + px(10)
+  named := strings.trim_space(rule.label) != ""
+  title := named ? rule.label : "(unnamed rule)"
+  imgui.DrawList_AddText(
+    dl,
+    {tx, math.round(hp.y + (head_h - imgui.GetTextLineHeight()) * 0.5)},
+    u32_of(named ? COL_TEXT : tint(COL_TEXT_DIM, 0.9)),
+    gui_fit(title, hp.x + head_w - tx),
+  )
+
+  // --- once / while, as two chips rather than one checkbox with a sentence after it. Both options are
+  // on screen and the filled one is the answer, which is a state you can read without clicking it.
+  imgui.SameLine(0, px(8))
+  if gui_chip("fireonce", once_label, COL_ACCENT, rule.fire_on_edge, ED_FIRE_ONCE_TIP) && !rule.fire_on_edge {
+    ed_snapshot(ed)
+    rule.fire_on_edge = true
+    ed.dirty = true
+  }
+  imgui.SameLine(0, px(4))
+  if gui_chip("firewhile", while_label, COL_ACCENT, !rule.fire_on_edge, ED_FIRE_WHILE_TIP) && rule.fire_on_edge {
+    ed_snapshot(ed)
+    rule.fire_on_edge = false
+    ed.dirty = true
+  }
+
+  imgui.SameLine(0, px(14))
+  first := index == 0
+  if first {
+    imgui.BeginDisabled()
+  }
+  if gui_icon_button("up", ICON_ARROW_UP, false, "Move up - this rule then interrupts the one it passed", nil, ED_ROW_BTN) {
+    edit.move_rule, edit.rule_delta = rule.id, -1
+  }
+  if first {
+    imgui.EndDisabled()
+  }
+  imgui.SameLine(0, px(4))
+  last := index >= len(ed.doc.rules) - 1
+  if last {
+    imgui.BeginDisabled()
+  }
+  if gui_icon_button("down", ICON_ARROW_DOWN, false, "Move down - the rule it passed now interrupts this one", nil, ED_ROW_BTN) {
+    edit.move_rule, edit.rule_delta = rule.id, 1
+  }
+  if last {
+    imgui.EndDisabled()
+  }
+
+  imgui.SameLine(0, px(4))
+  if gui_icon_button("more", ICON_MORE, false, "More - turn it off, duplicate it, delete it", nil, ED_ROW_BTN) {
+    imgui.OpenPopup("##rulemenu")
+  }
+  if imgui.BeginPopup("##rulemenu") {
+    if imgui.Selectable(rule.enabled ? "Turn off" : "Turn on") {
+      ed_snapshot(ed)
+      rule.enabled = !rule.enabled
+      ed.dirty = true
+    }
+    if imgui.IsItemHovered() {
+      imgui.SetTooltip("A rule that is off is skipped entirely - the way to isolate one without deleting it.")
+    }
+    if imgui.Selectable("Duplicate") {
+      edit.duplicate_rule = rule.id
+    }
+    imgui.Separator()
+    imgui.PushStyleColorImVec4(.Text, COL_BAD)
+    if imgui.Selectable("Delete") {
+      edit.delete_rule = rule.id
+    }
+    imgui.PopStyleColor(1)
+    imgui.EndPopup()
+  }
+}
+
+ED_FIRE_ONCE_TIP ::
+  "ONCE: fires the moment its WHEN becomes true and runs its steps to the end, even if the condition " +
+  "goes false underneath it. Re-arms when the condition goes false again."
+ED_FIRE_WHILE_TIP :: "WHILE: runs for as long as its WHEN holds, and is stopped the moment it does not."
+
+// The collapsed body: what this rule watches for, and what it does about it, one line each.
+@(private = "file")
+editor_card_summary :: proc(ed: ^Gui_Editor, f: ^Gui_Frame, rule: ^Rule, running: bool) {
+  when_tip := fmt.ctprintf(
+    "%s\n\n%s",
+    condition_title(rule.condition),
+    condition_row_count(rule.condition) > 1 \
+    ? (rule.condition.match_any ? "Any one of these rows holding is enough." : "Every one of these rows has to hold.") \
+    : event_blurb(rule.condition.first_row),
+  )
+  if editor_summary_row(
+    "##when",
+    ed_cat_icon(event_cat(rule.condition.first_row)),
+    ed_cat_color(event_cat(rule.condition.first_row)),
+    "WHEN",
+    condition_title(rule.condition),
+    condition_params_line(rule.condition),
+    when_tip,
+    false,
+    false,
+  ) {
+    ed_open_card(ed, rule.id)
+  }
+
+  for s, index in rule.steps {
+    imgui.PushIDInt(i32(index))
+    // The live marker is an IDENTITY match, not a positional one: script_node names the step actually
+    // executing, so it stays right even while you are editing the list it points into.
+    here := running && f.script_node == s.id
+    if editor_summary_row(
+      "##step",
+      ed_node_icon(s),
+      here ? COL_ACCENT : ed_node_color(s),
+      fmt.ctprintf("%d", index + 1),
+      block_title(s),
+      step_params_line(s),
+      fmt.ctprintf("%s\n\n%s", block_title(s), block_blurb(s)),
+      false,
+      here,
+    ) {
+      ed_open_card(ed, rule.id)
+    }
+    imgui.PopID()
+  }
+  if len(rule.steps) == 0 {
+    if editor_summary_row("##empty", ICON_ADD, COL_TEXT_DIM, "", "nothing yet - open it and add a step", "", nil, true, false) {
+      ed_open_card(ed, rule.id)
+    }
+  }
+}
+
+// One line of a collapsed card: an icon, a short lead, the phrase, and whatever values were tuned on it
+// dim on the right. Everything is FITTED to the room actually left over and the whole row is one hover
+// target - the full text is the tooltip, which is the trade this redesign is built on: the screen shows
+// the shape, the pointer gets the detail.
+@(private = "file")
+editor_summary_row :: proc(
+  id: cstring, // distinct per row WITHIN a card: the WHEN and the "nothing yet" line share its id scope
+  icon: rune,
+  icon_col: imgui.Vec4,
+  lead: cstring,
+  text, detail: string,
+  tip: cstring,
+  dim, live: bool,
+) -> bool {
+  h := imgui.GetTextLineHeight() + px(5)
+  w := max(px(60), imgui.GetContentRegionAvail().x - px(CARD_PAD))
+  p := imgui.GetCursorScreenPos()
+  clicked := imgui.InvisibleButton(id, {w, h})
+  hot := imgui.IsItemHovered()
+
+  dl := imgui.GetWindowDrawList()
+  ty := math.round(p.y + (h - imgui.GetTextLineHeight()) * 0.5)
+  if live {
+    // A dot in the left margin for the step actually running. It sits OUTSIDE the icon gutter so it
+    // cannot be mistaken for part of the block's own iconography.
+    imgui.DrawList_AddCircleFilled(dl, {p.x - px(7), p.y + h * 0.5}, px(3), u32_of(COL_ACCENT))
+  }
+  gui_draw_icon(dl, p.x + px(ED_ROW_ICON) * 0.5, p.y + h * 0.5, icon, tint(icon_col, hot ? 1.0 : 0.85))
+
+  x := p.x + px(ED_ROW_ICON) + px(6)
+  if lead != "" {
+    imgui.DrawList_AddText(dl, {x, ty}, u32_of(tint(icon_col, 0.9)), lead)
+    x += imgui.CalcTextSize(lead).x + px(8)
+  }
+  right := p.x + w
+  reserved := f32(0)
+  if detail != "" {
+    // Half the remaining room, at most: the phrase is the sentence and the values are the footnote, so
+    // a long argument list gets clipped before the thing it is an argument to does.
+    shown := gui_fit(detail, (right - x) * 0.5)
+    if wide := imgui.CalcTextSize(shown).x; wide > 0 {
+      imgui.DrawList_AddText(dl, {right - wide, ty}, u32_of(tint(COL_TEXT_DIM, 0.95)), shown)
+      reserved = wide + px(12)
+    }
+  }
+  imgui.DrawList_AddText(dl, {x, ty}, u32_of(dim ? COL_TEXT_DIM : (live ? COL_ACCENT : COL_TEXT)), gui_fit(text, right - x - reserved))
+  if tip != nil && hot {
+    imgui.SetTooltip("%s", tip)
+  }
+  return clicked
+}
+
+// The expanded body: the same three questions the card answers collapsed, now as editors. Nothing here
+// is new machinery - it is the inspector's forms, hosted by the row they are about instead of by a
+// panel off to one side.
+@(private = "file")
+editor_rule_body :: proc(ed: ^Gui_Editor, f: ^Gui_Frame, rule: ^Rule, slot: int, edit: ^Editor_Edit) {
   if ed.rule_label_for != rule.id {
     panel_buf_set(ed.rule_label_buffer[:], rule.label)
     ed.rule_label_for = rule.id
   }
-  imgui.SetNextItemWidth(-1)
-  if imgui.InputTextWithHint("##edrulelabel", "what is this rule for?", cstring(raw_data(ed.rule_label_buffer[:])), len(ed.rule_label_buffer)) {
+  imgui.Dummy({0, px(2)})
+  imgui.SetNextItemWidth(-px(CARD_PAD))
+  if imgui.InputTextWithHint(
+    "##rulelabel",
+    "name this rule - what is it for?",
+    cstring(raw_data(ed.rule_label_buffer[:])),
+    len(ed.rule_label_buffer),
+  ) {
     delete(rule.label)
     rule.label = strings.clone(strings.trim_space(panel_buf_str(ed.rule_label_buffer[:])))
     ed.dirty = true
@@ -1362,403 +1794,151 @@ gui_ed_rule_inspector :: proc(ed: ^Gui_Editor, rule: ^Rule, f: ^Gui_Frame) {
     ed_snapshot(ed)
   }
   if imgui.IsItemHovered() {
-    imgui.SetTooltip("A sentence for the list and the run log. It is what the dock's chips and the trace say when this rule takes over.")
+    imgui.SetTooltip("The card's headline, and what the run log and the dock say when this rule takes over.")
   }
 
-  imgui.SeparatorText("when")
+  editor_section("WHEN", ed_cat_color(.Sense), "What has to be true for this rule to be the one that runs.")
   // The SAME editor a step's condition gets, which is the whole reason the rule model cost so little
-  // UI: a rule's WHEN is a Script_Condition, so every widget already knew how to edit one. It passes
-  // nil for the step, which ed_params documents as the case where there is no caption to rebuild.
-  ed_condition_editor(ed, nil, &rule.condition, f, "rulecond", ed.text_buffers[ED_TEXT_CONDITION:ED_TEXT_UNTIL])
+  // UI: a rule's WHEN is a Script_Condition. It passes nil for the step, which ed_params documents as
+  // the case where there is no caption to rebuild.
+  ed_condition_editor(ed, nil, &rule.condition, f, "rulewhen", ed_win(ed_slot(ed, slot), ED_TEXT_CONDITION, ED_TEXT_UNTIL))
 
-  imgui.SeparatorText("how it fires")
-  once := rule.fire_on_edge
-  if imgui.RadioButton("once, when it starts", once) && !once {
-    ed_snapshot(ed)
-    rule.fire_on_edge = true
-    ed.dirty = true
+  editor_section("DO", ed_cat_color(.Combat), "In order, top to bottom. A step that fails stops the rest of them.")
+  for &s, index in rule.steps {
+    imgui.PushIDInt(i32(index))
+    editor_step_editor(ed, f, &s, index, len(rule.steps), slot + 1 + index, edit)
+    imgui.PopID()
   }
-  if imgui.IsItemHovered() {
-    imgui.SetTooltip("Fires on the rising edge and runs its steps to the end, even if the condition goes false underneath it. Re-arms when the condition goes false.")
-  }
-  if imgui.RadioButton("while it's true", !once) && once {
-    ed_snapshot(ed)
-    rule.fire_on_edge = false
-    ed.dirty = true
-  }
-  if imgui.IsItemHovered() {
-    imgui.SetTooltip("Runs for as long as the condition holds, and is stopped the moment it does not.")
-  }
-
-  imgui.SeparatorText("order")
-  imgui.PushStyleColorImVec4(.Text, COL_TEXT_DIM)
-  imgui.TextWrapped("Position is urgency: this rule interrupts every rule below it, and waits for every rule above.")
-  imgui.PopStyleColor(1)
-  imgui.Dummy({0, px(4)})
-  if index <= 0 {
-    imgui.BeginDisabled()
-  }
-  if imgui.Button("Move up", {-1, 0}) {
-    ed_move_rule(ed, rule.id, -1)
-  }
-  if index <= 0 {
-    imgui.EndDisabled()
+  if len(rule.steps) == 0 {
+    imgui.PushStyleColorImVec4(.Text, COL_TEXT_DIM)
+    imgui.TextUnformatted("nothing yet")
+    imgui.PopStyleColor(1)
   }
   imgui.Dummy({0, px(4)})
-  if index >= len(ed.doc.rules) - 1 {
-    imgui.BeginDisabled()
-  }
-  if imgui.Button("Move down", {-1, 0}) {
-    ed_move_rule(ed, rule.id, 1)
-  }
-  if index >= len(ed.doc.rules) - 1 {
-    imgui.EndDisabled()
-  }
-
-  imgui.Dummy({0, px(8)})
-  enabled := rule.enabled
-  if imgui.Checkbox("on##edruleon", &enabled) {
-    ed_snapshot(ed)
-    rule.enabled = enabled
-    ed.dirty = true
+  if imgui.SmallButton("+ step") {
+    edit.add_step_to = rule.id
   }
   if imgui.IsItemHovered() {
-    imgui.SetTooltip("Off, the rule is skipped entirely - the way to isolate one without deleting it.")
+    imgui.SetTooltip("Add a step to this rule's DO.")
   }
-
-  imgui.Dummy({0, px(8)})
-  imgui.PushStyleColorImVec4(.Button, tint(COL_BAD, 0.25))
-  if imgui.Button("Delete rule", {-1, 0}) {
-    ed_delete_rule(ed, rule.id)
-  }
-  imgui.PopStyleColor(1)
+  imgui.Dummy({0, px(2)})
 }
 
-// ===========================================================================
-// Chart options - every configurable value in the document, in one scroll
-// ===========================================================================
-//
-// The panel is GENERATED, not written. It walks the document and renders each step's arguments through
-// the same spec-driven ed_params the inspector uses, which is why the real work of this feature landed
-// in script_blocks.odin rather than here: a knob is only as good as the sentence beside it, and the
-// sentence lives in the catalog (script_selftest_meta is what keeps it there).
-//
-// Steps with nothing to configure are SKIPPED. Listing the empty ones would bury the numbers, which is
-// precisely the problem the panel exists to solve.
-
-// How many editable fields does this step have? Zero means it does not appear in the options panel.
+// A heading inside an open card. Coloured by the category it is about, with the sentence that used to
+// sit permanently under it moved onto the hover.
 @(private = "file")
-ed_step_option_count :: proc(s: Script_Step) -> int {
-  // Every ROW of a condition counts: a branch on `always and kills 50` has one settable number even
-  // though its first row has none, and skipping the node would hide it from the panel entirely.
-  condition_param_count :: proc(c: Script_Condition) -> int {
-    n := 0
-    for i in 0 ..< condition_row_count(c) {
-      if def := event_def(condition_row(c, i).kind); def != nil {
-        n += len(def.params)
-      }
-    }
-    return n
+editor_section :: proc(label: cstring, col: imgui.Vec4, tip: cstring) {
+  imgui.Dummy({0, px(8)})
+  imgui.PushStyleColorImVec4(.Text, tint(col, 0.95))
+  imgui.TextUnformatted(label)
+  imgui.PopStyleColor(1)
+  if imgui.IsItemHovered() {
+    imgui.SetTooltip("%s", tip)
   }
-  n := 0
+  imgui.Dummy({0, px(2)})
+}
+
+// ONE STEP, expanded: which shape it is, which block, that block's arguments, and an optional early-out.
+@(private = "file")
+editor_step_editor :: proc(ed: ^Gui_Editor, f: ^Gui_Frame, s: ^Script_Step, index, count, slot: int, edit: ^Editor_Edit) {
+  window := ed_slot(ed, slot)
+  btn := px(ED_ROW_BTN)
+  imgui.Dummy({0, px(4)})
+
+  // The row's own header: ordinal, shape, and where it sits. `kind` is a combo rather than two buttons
+  // because the two shapes hold the same payload and differ only in what is done with it - swapping is
+  // an edit, not a delete-and-recreate.
+  imgui.PushStyleColorImVec4(.Text, ed_node_color(s^))
+  imgui.TextUnformatted(fmt.ctprintf("%d", index + 1))
+  imgui.PopStyleColor(1)
+  imgui.SameLine(0, px(8))
+  imgui.SetNextItemWidth(px(110))
+  if imgui.BeginCombo("##op", fmt.ctprintf("%s", BHV_OP_NAMES[s.op])) {
+    ed_op_choice(ed, s, .Action, "action - do something")
+    ed_op_choice(ed, s, .Wait_For, "wait_for - stay on this step until the condition holds")
+    imgui.EndCombo()
+  }
+
+  imgui.SameLine(0, 0)
+  imgui.SetCursorPosX(imgui.GetCursorPosX() + imgui.GetContentRegionAvail().x - px(CARD_PAD) - btn * 3 - px(4) * 2)
+  first := index == 0
+  if first {
+    imgui.BeginDisabled()
+  }
+  if gui_icon_button("sup", ICON_ARROW_UP, false, "Run this step earlier", nil, ED_ROW_BTN) {
+    edit.move_step, edit.step_delta = s.id, -1
+  }
+  if first {
+    imgui.EndDisabled()
+  }
+  imgui.SameLine(0, px(4))
+  last := index >= count - 1
+  if last {
+    imgui.BeginDisabled()
+  }
+  if gui_icon_button("sdown", ICON_ARROW_DOWN, false, "Run this step later", nil, ED_ROW_BTN) {
+    edit.move_step, edit.step_delta = s.id, 1
+  }
+  if last {
+    imgui.EndDisabled()
+  }
+  imgui.SameLine(0, px(4))
+  if gui_icon_button("sdel", ICON_CLOSE, false, "Remove this step", COL_BAD, ED_ROW_BTN) {
+    edit.delete_step = s.id
+  }
+
   switch s.op {
   case .Action:
-    if def := action_def(s.action.kind); def != nil {
-      n += len(def.params)
-    }
-    if s.has_until {
-      n += condition_param_count(s.until)
-    }
-  case .Wait_For:
-    n += condition_param_count(s.condition)
-  }
-  return n
-}
-
-// Does this step match the search box? Matches on everything the panel actually SHOWS - the block's
-// title and spelling, its section, and every argument's title and help - so searching "range" finds
-// the melee reach whether or not you remember which node holds it.
-@(private = "file")
-ed_option_match :: proc(s: Script_Step, query: string) -> bool {
-  if query == "" {
-    return true
-  }
-  hit :: proc(hay, needle: string) -> bool {
-    return strings.contains(strings.to_lower(hay, context.temp_allocator), needle)
-  }
-  if hit(block_title(s), query) || hit(block_name(s), query) {
-    return true
-  }
-  spec_hit :: proc(spec: []Param_Spec, query: string) -> bool {
-    for p in spec {
-      if strings.contains(strings.to_lower(param_title(p), context.temp_allocator), query) ||
-         strings.contains(strings.to_lower(p.help, context.temp_allocator), query) ||
-         strings.contains(p.name, query) {
-        return true
-      }
-    }
-    return false
-  }
-  if def := action_def(s.action.kind); def != nil && spec_hit(def.params, query) {
-    return true
-  }
-  condition_matches_search :: proc(c: Script_Condition, query: string, spec_hit: proc(spec: []Param_Spec, query: string) -> bool) -> bool {
-    for i in 0 ..< condition_row_count(c) {
-      if def := event_def(condition_row(c, i).kind); def != nil && spec_hit(def.params, query) {
-        return true
-      }
-    }
-    return false
-  }
-  if condition_matches_search(s.condition, query, spec_hit) {
-    return true
-  }
-  if s.has_until && condition_matches_search(s.until, query, spec_hit) {
-    return true
-  }
-  return false
-}
-
-// One text buffer per string argument per node, because the panel draws every node at once. See the
-// comment on Gui_Editor.options_text_buffers for why this is re-seeded on a revision counter rather than per frame.
-@(private = "file")
-ed_seed_options_text_buffers :: proc(ed: ^Gui_Editor) {
-  // Rules contribute one WINDOW per rule (its WHEN) plus one per step of its DO, laid out in the same
-  // flat array and in the same reading order. Counting them the same way it indexes them is what keeps
-  // the stride honest - getting those two out of step is the bug this seeding already carries a comment
-  // about (a stride of 6 against a seed of 18 showed every row its neighbour's arguments).
-  count := ed_option_slot_count(ed)
-  need := count * ED_TEXT_BUFFERS_PER_STEP
-  if ed.options_seeded_revision == ed.options_revision && ed.options_seeded_step_count == count && len(ed.options_text_buffers) == need {
-    return
-  }
-  resize(&ed.options_text_buffers, need)
-  slot := 0
-  window :: proc(ed: ^Gui_Editor, slot: int) -> [][ED_TEXT_BUFFER_SIZE]u8 {
-    b := slot * ED_TEXT_BUFFERS_PER_STEP
-    return ed.options_text_buffers[b:b + ED_TEXT_BUFFERS_PER_STEP]
-  }
-  for &rule in ed.doc.rules {
-    ed_seed_condition_text_buffers(window(ed, slot), rule.condition)
-    slot += 1
-    for s in rule.steps {
-      ed_seed_step_text_buffers(window(ed, slot), s)
-      slot += 1
-    }
-  }
-  ed.options_seeded_revision = ed.options_revision
-  ed.options_seeded_step_count = count
-}
-
-// How many text-buffer windows this document needs. ONE definition, used by the seeding above and by
-// the indexing in gui_ed_rules - see the stride note there.
-@(private = "file")
-ed_option_slot_count :: proc(ed: ^Gui_Editor) -> int {
-  n := 0
-  for rule in ed.doc.rules {
-    n += 1 + len(rule.steps) // the WHEN, then each step of the DO
-  }
-  return n
-}
-
-
-// Every ROW's arguments, for the rule list. Which event each row IS is chosen in the inspector - this
-// pane sets values - so a multi-row condition contributes each row's numbers, labelled by its own
-// block title when there is more than one and it would otherwise be ambiguous.
-@(private = "file")
-ed_condition_params :: proc(ed: ^Gui_Editor, s: ^Script_Step, id: cstring, condition: ^Script_Condition, text_buffers: [][ED_TEXT_BUFFER_SIZE]u8, f: ^Gui_Frame) {
-  n := condition_row_count(condition^)
-  for i in 0 ..< n {
-    r := condition_row_ptr(condition, i)
-    def := event_def(r.kind)
-    if def == nil || len(def.params) == 0 {
-      continue
-    }
-    if n > 1 {
-      imgui.PushStyleColorImVec4(.Text, COL_TEXT_DIM)
-      imgui.TextUnformatted(fmt.ctprintf("%s", event_title(r^)))
-      imgui.PopStyleColor(1)
-    }
-    lo := i * 2
-    if lo + 1 >= len(text_buffers) {
-      continue
-    }
-    ed_params(ed, s, fmt.ctprintf("%s%d", id, i), def.params, &r.nums, &r.strs, text_buffers[lo:lo + 2], f)
-  }
-}
-
-@(private = "file")
-// THE RULE LIST, as the editor draws it: a WHEN column and a numbered DO beside it, top to bottom, in
-// priority order. This is the whole authoring surface for a rule-list behaviour - there is no canvas,
-// because there is nothing to place and nothing to wire.
-//
-// It is deliberately built out of the SAME editors the options panel uses (ed_condition_params,
-// ed_params, ed_call_args). That is not code reuse for its own sake: a rule's WHEN is a
-// Script_Condition and a rule's step is a Script_Step, exactly as they were, so any widget that could
-// edit one before can edit one now. What changed is the container, and only the container.
-gui_ed_rules :: proc(ps: ^Panel_State, ed: ^Gui_Editor, f: ^Gui_Frame) {
-  ed_seed_options_text_buffers(ed)
-
-  imgui.PushStyleColorImVec4(.Text, COL_TEXT_DIM)
-  imgui.TextWrapped(
-    "%s",
-    fmt.ctprintf(
-      "Read top to bottom every tick: the first rule whose WHEN holds runs its DO. A rule higher in the list interrupts one lower down, and the lower one resumes where it was.%s",
-      ed.doc.route == "" ? "" : fmt.tprintf("  Route: %s.", ed.doc.route),
-    ),
-  )
-  imgui.PopStyleColor(1)
-  imgui.Dummy({0, px(4)})
-
-  if !imgui.BeginChild("##rulelist", {0, 0}) {
-    imgui.EndChild()
-    return
-  }
-  defer imgui.EndChild()
-
-  // Descriptions inline: this pane IS what you are reading, unlike the inspector beside it.
-  ed.param_help_inline = true
-  defer ed.param_help_inline = false
-
-  // Structural edits are DEFERRED to the end of the frame. Adding or deleting a row re-allocates
-  // ed.doc.rules, and doing that mid-walk would leave the `for &rule` loop holding a pointer into
-  // freed memory - the same reason the browser's open request is honoured after its list ends.
-  add_step_to := Node_Id(0)
-  add_rule := false
-
-  slot := 0
-  for &rule, ri in ed.doc.rules {
-    imgui.PushIDInt(i32(ri))
-    imgui.Dummy({0, px(8)})
-    imgui.SeparatorText(fmt.ctprintf("%d.  %s", ri + 1, rule.label == "" ? "(unnamed rule)" : rule.label))
-    // A click in the trace strip or the Problems tab asked for this row. Honoured after the heading is
-    // submitted, because SetScrollHereY works off the item just drawn.
-    if ed.scroll_to != 0 && ed.scroll_to == rule.id {
-      imgui.SetScrollHereY(0.2)
-      ed.scroll_to = 0
-    }
-
-    // --- WHEN ---
-    imgui.PushStyleColorImVec4(.Text, ed_cat_color(.Sense))
-    if imgui.SmallButton(fmt.ctprintf("WHEN  %s", condition_title(rule.condition))) {
-      ed_sel_only(ed, rule.id) // the inspector edits the RULE: its label, its WHEN, where it sits
-    }
-    imgui.PopStyleColor(1)
-    if imgui.IsItemHovered() {
-      imgui.SetTooltip("Edit this rule - its name, what selects it, and whether it fires once or runs while true.")
-    }
-    b := slot * ED_TEXT_BUFFERS_PER_STEP
-    ed_condition_params(ed, nil, "when", &rule.condition, ed.options_text_buffers[b + ED_TEXT_CONDITION:b + ED_TEXT_UNTIL], f)
-    slot += 1
-
-    // Once vs while, per row. The verb supplies the default when a rule is authored; this is the
-    // override, and it is the visible form of Condition_State.latched.
-    edge := rule.fire_on_edge
-    if imgui.Checkbox("once, when it starts", &edge) {
+    ed_action_editor(ed, s, f, ed_win(window, 0, 2))
+    // A long-running action can end early. Only an action: a wait_for IS its condition.
+    has := s.has_until
+    if imgui.Checkbox("end early when...", &has) {
       ed_snapshot(ed)
-      rule.fire_on_edge = edge
+      s.has_until = has
+      if has && s.until.kind == .None {
+        ed_set_event_kind(ed, s, &s.until, .Always)
+      }
+      ed_relabel(s)
       ed.dirty = true
     }
     if imgui.IsItemHovered() {
-      imgui.SetTooltip("On: fires on the rising edge and runs to completion. Off: runs for as long as the condition holds, and stops the moment it does not.")
+      imgui.SetTooltip("Stop this block the moment something else becomes true, instead of letting it run to its own end.")
     }
-
-    // --- DO ---
-    imgui.Dummy({0, px(4)})
-    imgui.PushStyleColorImVec4(.Text, COL_TEXT_DIM)
-    imgui.TextUnformatted("DO")
-    imgui.PopStyleColor(1)
-    for &s, si in rule.steps {
-      imgui.PushIDInt(i32(si))
-      sb := slot * ED_TEXT_BUFFERS_PER_STEP
-      // Icon AND colour, both off the block's category. Two signals for one fact is not redundancy
-      // here: colour is what you see scanning the list, and the icon is what survives at a glance on a
-      // row whose title you have not read yet.
-      imgui.PushStyleColorImVec4(.Text, ed_node_color(s))
-      if imgui.SmallButton(fmt.ctprintf("  %r  %d. %s", ed_node_icon(s), si + 1, block_title(s))) {
-        ed_sel_only(ed, s.id)
-      }
-      imgui.PopStyleColor(1)
-      if ed.scroll_to != 0 && ed.scroll_to == s.id {
-        imgui.SetScrollHereY(0.2)
-        ed.scroll_to = 0
-      }
-      #partial switch s.op {
-      case .Action:
-        if def := action_def(s.action.kind); def != nil {
-          ed_params(ed, &s, "act", def.params, &s.action.nums, &s.action.strs, ed.options_text_buffers[sb + 0:sb + 2], f)
-        }
-        if s.has_until {
-          imgui.PushStyleColorImVec4(.Text, COL_TEXT_DIM)
-          imgui.TextUnformatted(fmt.ctprintf("ends early when: %s", condition_title(s.until)))
-          imgui.PopStyleColor(1)
-          ed_condition_params(ed, &s, "until", &s.until, ed.options_text_buffers[sb + ED_TEXT_UNTIL:sb + ED_TEXT_BUFFERS_PER_STEP], f)
-        }
-      case .Wait_For:
-        ed_condition_params(ed, &s, "cond", &s.condition, ed.options_text_buffers[sb + ED_TEXT_CONDITION:sb + ED_TEXT_UNTIL], f)
-      }
-      imgui.PopID()
-      slot += 1
+    if s.has_until {
+      ed_condition_editor(ed, s, &s.until, f, "until", ed_win(window, ED_TEXT_UNTIL, ED_TEXT_BUFFERS_PER_STEP))
     }
-    if len(rule.steps) == 0 {
-      imgui.PushStyleColorImVec4(.Text, COL_TEXT_DIM)
-      imgui.TextUnformatted("  (nothing yet)")
-      imgui.PopStyleColor(1)
-    }
-    imgui.Dummy({0, px(2)})
-    if imgui.SmallButton("+ step") {
-      add_step_to = rule.id
-    }
-    if imgui.IsItemHovered() {
-      imgui.SetTooltip("Add a step to this rule's DO. Steps run in order, and one that fails stops the rest.")
-    }
-    imgui.PopID()
-  }
-
-  if len(ed.doc.rules) == 0 {
-    imgui.PushStyleColorImVec4(.Text, COL_TEXT_DIM)
-    imgui.Dummy({0, px(8)})
-    imgui.TextWrapped("This behaviour has no rules yet. A rule is one WHEN and what to DO about it.")
-    imgui.PopStyleColor(1)
-  }
-
-  imgui.Dummy({0, px(10)})
-  if imgui.Button("+ rule", {px(120), 0}) {
-    add_rule = true
-  }
-  if imgui.IsItemHovered() {
-    imgui.SetTooltip("Add a rule at the BOTTOM of the list. Move it up to make it more urgent than the ones above it.")
-  }
-
-  // The deferred edits, now that nothing holds a pointer into the arrays.
-  if add_rule {
-    ed_sel_only(ed, ed_add_rule(ed))
-  } else if add_step_to != 0 {
-    // Selected as it is created, so the inspector is already showing the block picker - a new step is
-    // `action` with no block chosen, and the next thing you have to do is choose one.
-    if id := ed_add_step(ed, add_step_to, .Action); id != 0 {
-      ed_sel_only(ed, id)
-    }
+  case .Wait_For:
+    ed_condition_editor(ed, s, &s.condition, f, "cond", ed_win(window, ED_TEXT_CONDITION, ED_TEXT_UNTIL))
   }
 }
 
-// The OPTIONS tab: what the behaviour is, rather than what it does.
-//
-// It used to be a generated list of every settable value in the document, because the values lived on
-// nodes scattered across a canvas and there was nowhere else to see them all. The rule list IS that
-// view now - gui_ed_rules draws each rule's arguments inline under its own row - so what is left here
-// is the handful of facts that belong to the document as a whole and to no rule in particular.
-gui_ed_options :: proc(ps: ^Panel_State, ed: ^Gui_Editor, f: ^Gui_Frame) {
-  imgui.PushStyleColorImVec4(.Text, COL_TEXT_DIM)
-  imgui.TextWrapped("What this behaviour IS. The rules themselves - and every value they take - are on the Rules tab.")
-  imgui.PopStyleColor(1)
-  imgui.Dummy({0, px(6)})
+// A sub-window of one row's text buffers, bounds-checked. nil in gives nil out, which every field
+// widget already treats as "no buffer" - see the length tests in ed_params.
+@(private = "file")
+ed_win :: proc(window: [][ED_TEXT_BUFFER_SIZE]u8, lo, hi: int) -> [][ED_TEXT_BUFFER_SIZE]u8 {
+  if window == nil || hi > len(window) || lo < 0 || lo >= hi {
+    return nil
+  }
+  return window[lo:hi]
+}
 
-  if !imgui.BeginChild("##optlist", {0, 0}) {
-    imgui.EndChild()
+// BEHAVIOUR SETTINGS: what the behaviour IS, rather than what it does.
+//
+// A popup, because these are three facts about the whole document and they do not change while you are
+// authoring rules - which is exactly the shape of a thing that should be one click away rather than
+// permanently occupying a third of the window. They used to be a tab in a sidebar, next to a
+// per-selection inspector and a linter, three panels that had nothing to do with each other.
+@(private = "file")
+editor_settings_popup :: proc(ed: ^Gui_Editor) {
+  if ed.settings_open {
+    imgui.OpenPopup("##edsettings")
+    ed.settings_open = false
+  }
+  imgui.SetNextWindowSize({px(420), 0})
+  if !imgui.BeginPopup("##edsettings") {
     return
   }
-  defer imgui.EndChild()
+  defer imgui.EndPopup()
 
   imgui.SeparatorText("Description")
   if ed.desc_buffer_for != ed.doc.name {
@@ -1774,15 +1954,15 @@ gui_ed_options :: proc(ps: ^Panel_State, ed: ^Gui_Editor, f: ^Gui_Frame) {
   if imgui.IsItemActivated() {
     ed_snapshot(ed)
   }
-  imgui.PushStyleColorImVec4(.Text, tint(COL_TEXT_DIM, 0.85))
-  imgui.TextWrapped("Shown next to this behaviour's name in the browser. Without one, its tile is a bare filename.")
-  imgui.PopStyleColor(1)
+  if imgui.IsItemHovered() {
+    imgui.SetTooltip("Shown next to this behaviour's name in the browser. Without one, its tile is a bare filename.")
+  }
 
   // THE ROUTE. Beside the rules rather than inside them, because a route is the one genuinely ORDERED
   // thing in this domain and it already has a better editor than any list could be - you draw it on the
   // map. `patrol` walks whatever is named here, one stop per turn, so anything more urgent gets its go
   // between stops.
-  imgui.Dummy({0, px(10)})
+  imgui.Dummy({0, px(8)})
   imgui.SeparatorText("Route")
   routes := waypoint_list_names()
   label := ed.doc.route == "" ? cstring("(none)") : fmt.ctprintf("%s", ed.doc.route)
@@ -1808,11 +1988,44 @@ gui_ed_options :: proc(ps: ^Panel_State, ed: ^Gui_Editor, f: ^Gui_Frame) {
   if len(routes) == 0 {
     imgui.TextWrapped("No saved routes. Draw one on the radar (mode W), then 'waypoints save <name>'.")
   } else {
-    imgui.TextWrapped("The waypoint set a 'patrol' step walks. Recorded on the radar and saved with 'waypoints save <name>'.")
+    imgui.TextWrapped("The waypoint set a 'patrol' step walks. Drawn on the radar, saved with 'waypoints save <name>'.")
   }
   imgui.PopStyleColor(1)
 
-  imgui.Dummy({0, px(10)})
+  // THE FENCE. Same shape as the route above and for the same reason: the area the behaviour is allowed
+  // to work in is drawn on the map, not written in a list. Applied when the run starts and PUT BACK when
+  // it ends, so carrying one costs you nothing the next time you run something else.
+  imgui.Dummy({0, px(8)})
+  imgui.SeparatorText("Area")
+  fences := fence_list_names()
+  fence_label := ed.doc.fence == "" ? cstring("(anywhere)") : fmt.ctprintf("%s", ed.doc.fence)
+  imgui.SetNextItemWidth(-1)
+  if imgui.BeginCombo("##edfence", fence_label) {
+    if imgui.Selectable("(anywhere)", ed.doc.fence == "") {
+      ed_snapshot(ed)
+      delete(ed.doc.fence)
+      ed.doc.fence = strings.clone("")
+      ed.dirty = true
+    }
+    for name in fences {
+      if imgui.Selectable(fmt.ctprintf("%s", name), name == ed.doc.fence) {
+        ed_snapshot(ed)
+        delete(ed.doc.fence)
+        ed.doc.fence = strings.clone(name)
+        ed.dirty = true
+      }
+    }
+    imgui.EndCombo()
+  }
+  imgui.PushStyleColorImVec4(.Text, tint(COL_TEXT_DIM, 0.85))
+  if len(fences) == 0 {
+    imgui.TextWrapped("No saved areas. Draw one on the map (the zone tool, E) and press Save there.")
+  } else {
+    imgui.TextWrapped("Never target or walk outside this area while the behaviour runs. Your own fence is restored when it stops.")
+  }
+  imgui.PopStyleColor(1)
+
+  imgui.Dummy({0, px(8)})
   imgui.SeparatorText("Collision")
   ignore := ed.doc.ignore_collision
   if imgui.Checkbox("ignore collision##edcoll", &ignore) {
@@ -1820,13 +2033,53 @@ gui_ed_options :: proc(ps: ^Panel_State, ed: ^Gui_Editor, f: ^Gui_Frame) {
     ed.doc.ignore_collision = ignore
     ed.dirty = true
   }
-  imgui.PushStyleColorImVec4(.Text, tint(COL_TEXT_DIM, 0.85))
-  imgui.TextWrapped(
-    "Pick and approach monsters without checking the path is clear. For a map whose floor props do not " +
-    "really block - most dungeons. Everywhere else it will happily walk you into a wall.",
-  )
-  imgui.PopStyleColor(1)
-  imgui.Dummy({0, px(6)})
+  if imgui.IsItemHovered() {
+    imgui.SetTooltip(
+      "Pick and approach monsters without checking the path is clear. For a map whose floor props do not " +
+      "really block - most dungeons. Everywhere else it will happily walk you into a wall.",
+    )
+  }
+  imgui.Dummy({0, px(4)})
+}
+
+// THE LINTER'S VERDICT, behind the badge that counts it. Same rows it always had - every one jumps to
+// the rule it is about - hosted by the thing that told you there was something to read.
+@(private = "file")
+editor_problems_popup :: proc(ed: ^Gui_Editor, problems: []Chart_Problem) {
+  if ed.problems_open {
+    imgui.OpenPopup("##edproblems")
+    ed.problems_open = false
+  }
+  imgui.SetNextWindowSize({px(520), 0})
+  if !imgui.BeginPopup("##edproblems") {
+    return
+  }
+  defer imgui.EndPopup()
+  gui_ed_problems(ed, problems)
+}
+
+// Ctrl+Z / Ctrl+Y / Delete, at the IMGUI level rather than raylib's. The editor is modal, and
+// gui_modal_up closes the radar's whole input gate while it is up, so a raylib poll never sees a key
+// pressed in here - which is why the buttons carried these shortcuts in their tooltips for a long time
+// while nothing was listening. Every one has a clickable twin, per CLAUDE.md, so all three are
+// verifiable without a keyboard.
+@(private = "file")
+editor_shortcuts :: proc(ed: ^Gui_Editor) {
+  // Not while a text field has the keyboard: Ctrl+Z belongs to the box you are typing in, and Delete
+  // is a character.
+  if imgui.GetIO().WantTextInput {
+    return
+  }
+  ctrl :: imgui.KeyChord(imgui.Key.ImGuiMod_Ctrl)
+  if imgui.IsKeyChordPressed(ctrl | imgui.KeyChord(imgui.Key.Z)) {
+    ed_undo(ed)
+  }
+  if imgui.IsKeyChordPressed(ctrl | imgui.KeyChord(imgui.Key.Y)) {
+    ed_redo(ed)
+  }
+  if imgui.IsKeyChordPressed(imgui.KeyChord(imgui.Key.Delete)) {
+    ed_delete_selection(ed)
+  }
 }
 
 @(private = "file")
@@ -1852,7 +2105,10 @@ ed_def_label :: proc(title, name: string) -> cstring {
 @(private = "file")
 ed_action_editor :: proc(ed: ^Gui_Editor, s: ^Script_Step, f: ^Gui_Frame, text_buffers: [][ED_TEXT_BUFFER_SIZE]u8) {
   cur := action_def(s.action.kind)
-  imgui.SetNextItemWidth(-1)
+  // Full width MINUS the card's own padding. A negative item width is measured off the content region,
+  // which knows about the indent on the LEFT and nothing about the margin the card wants on the right -
+  // so a bare -1 runs the combo out past the card it is sitting in.
+  imgui.SetNextItemWidth(-px(CARD_PAD))
   if imgui.BeginCombo("##edact", cur == nil ? "(pick a block)" : ed_def_label(cur.title, cur.name)) {
     for def in ACTIONS {
       // Same split as the palette (see ed_pal_row): only a NOT-BUILT block is unpickable. One that
@@ -1958,9 +2214,8 @@ ed_condition_editor :: proc(ed: ^Gui_Editor, s: ^Script_Step, condition: ^Script
     condition_remove_row(condition, drop)
     if s != nil {
       ed_relabel(s)
-      ed.text_buffers_for_node = 0 // the rows shifted under the buffers
     }
-    ed.options_revision += 1
+    ed.options_revision += 1 // the rows shifted under the buffers - reseed them
     ed.dirty = true
   }
   if n < SCRIPT_MAX_CONDITION_ROWS {
@@ -1969,7 +2224,6 @@ ed_condition_editor :: proc(ed: ^Gui_Editor, s: ^Script_Step, condition: ^Script
       condition_add_row(condition, Script_Event{kind = .Always})
       if s != nil {
         ed_relabel(s)
-        ed.text_buffers_for_node = 0
       }
       ed.options_revision += 1
       ed.dirty = true
@@ -1995,7 +2249,7 @@ ed_condition_row_editor :: proc(ed: ^Gui_Editor, s: ^Script_Step, event: ^Script
     imgui.SetTooltip("Invert it. The negation lives on the event, so it works the same in every slot it can appear.")
   }
   imgui.SameLine(0, px(8))
-  imgui.SetNextItemWidth(-1)
+  imgui.SetNextItemWidth(-px(CARD_PAD)) // see the note on the action combo about the right margin
   if imgui.BeginCombo(fmt.ctprintf("##ev%s", id), def == nil ? "(pick an event)" : ed_def_label(def.title, def.name)) {
     for def in EVENTS {
       if def.not_built { // see the action combo above - only "no code behind it" is unpickable
@@ -2077,20 +2331,17 @@ ed_params :: proc(
     imgui.SetTooltip("%s", fmt.ctprintf("%s  (%s)\n\n%s", title, p.name, p.help))
   }
 
-  // Two densities. The inspector keeps ImGui's label-to-the-right form, which is compact and fine next
-  // to a canvas. The options panel is a FORM - a narrow column you read top to bottom - so the label
-  // goes on its own line above a full-width field, with the description under it.
-  inline := ed.param_help_inline
-  fieldw := inline ? f32(-1) : px(150)
+  // ONE density, and it is the compact one: a modest field with its title beside it and the catalog's
+  // help on the hover. There used to be a second - title on its own line, full-width field, help
+  // spelled out underneath - for a panel that WAS the thing you were reading. The rule cards are that
+  // thing now, and a card whose every argument carried a paragraph is precisely the wall of text they
+  // were built to replace, so the verbose form went rather than moved.
+  fieldw := px(150)
 
   for p, i in spec {
     slot := param_slot(spec, i)
     title := param_title(p)
     label := fmt.ctprintf("%s##%s%d", title, id, i)
-    if inline {
-      imgui.TextUnformatted(fmt.ctprintf("%s", title))
-      label = fmt.ctprintf("##%s%d", id, i)
-    }
     changed := false
     // An optional argument still at its default is not empty, it is DEFERRING - to the configured
     // attack_range, to "any monster". Drawing it dim says that, where a black 0 would read as a
@@ -2162,8 +2413,7 @@ ed_params :: proc(
         } else {
           ed.coord_expression_field = expression_hash
         }
-        ed.text_buffers_for_node = 0 // the slot's text changed under the buffers
-        ed.options_revision += 1
+        ed.options_revision += 1 // the slot's text changed under the buffers - reseed them
         changed = true
         as_expression = !as_expression
       }
@@ -2196,7 +2446,7 @@ ed_params :: proc(
             .Str,
             nil,
             "@spot",
-            inline ? f32(-1) : px(200),
+            px(200),
             f,
             referenced,
           ) {
@@ -2205,11 +2455,9 @@ ed_params :: proc(
           snap_on_edit_start(ed)
           help_tip(p, title)
         }
-        if !inline {
-          imgui.SameLine(0, px(8))
-          imgui.TextUnformatted(fmt.ctprintf("%s", title))
-          help_tip(p, title)
-        }
+        imgui.SameLine(0, px(8))
+        imgui.TextUnformatted(fmt.ctprintf("%s", title))
+        help_tip(p, title)
         break
       }
       x := f32(nums[slot])
@@ -2260,14 +2508,12 @@ ed_params :: proc(
           )
         }
       }
-      if !inline {
-        imgui.SameLine(0, px(8))
-        imgui.TextUnformatted(fmt.ctprintf("%s", title))
-        help_tip(p, title)
-      }
+      imgui.SameLine(0, px(8))
+      imgui.TextUnformatted(fmt.ctprintf("%s", title))
+      help_tip(p, title)
     case .Str:
       if slot >= 0 && slot < len(text_buffers) {
-        imgui.SetNextItemWidth(inline ? f32(-1) : px(200))
+        imgui.SetNextItemWidth(px(200))
         if imgui.InputTextWithHint(label, "", cstring(raw_data(text_buffers[slot][:])), len(text_buffers[slot])) {
           delete(strs[slot])
           strs[slot] = strings.clone(panel_buf_str(text_buffers[slot][:]))
@@ -2276,7 +2522,7 @@ ed_params :: proc(
         snap_on_edit_start(ed)
         help_tip(p, title)
       }
-    case .Names, .Mob, .Key, .Var_Name, .Choice, .Chart_Name:
+    case .Names, .Mob, .Key, .Var_Name, .Choice, .Chart_Name, .Interaction_Name:
       // Everything the catalog says something about the SHAPE of. Storage is identical to .Str - one
       // string slot - and so is the file; the kind only decides what gets offered while you type.
       if slot >= 0 && slot < len(text_buffers) {
@@ -2292,6 +2538,8 @@ ed_params :: proc(
           hint = "name, not @name"
         case .Chart_Name:
           hint = "one of your blocks"
+        case .Interaction_Name:
+          hint = "a recorded NPC interaction"
         case .Choice, .Str, .Num, .Duration, .Percent, .Coord:
         }
         if ed_suggest_field(
@@ -2303,7 +2551,7 @@ ed_params :: proc(
           p.kind,
           p.choices,
           hint,
-          inline ? f32(-1) : px(200),
+          px(200),
           f,
         ) {
           changed = true
@@ -2315,15 +2563,6 @@ ed_params :: proc(
     if defaulted {
       imgui.PopStyleColor(1)
     }
-    // The options panel spells the description out under every field; the node inspector leaves it in
-    // the tooltip. Same renderer, two densities - the inspector is a sidebar next to a canvas you are
-    // reading, the options panel IS what you are reading.
-    if ed.param_help_inline && p.help != "" {
-      imgui.PushStyleColorImVec4(.Text, tint(COL_TEXT_DIM, 0.85))
-      imgui.TextWrapped("%s", fmt.ctprintf("%s", p.help))
-      imgui.PopStyleColor(1)
-      imgui.Dummy({0, px(3)})
-    }
     if changed {
       if s != nil {
         ed_relabel(s)
@@ -2333,12 +2572,9 @@ ed_params :: proc(
   }
 }
 
-// One step's owned strings into one ED_TEXT_BUFFERS_PER_STEP-sized window. Shared by the inspector (which has
-// exactly one window) and the options panel (which keeps one per node), so the two can never disagree
-// about which slot a row's text lives in.
-@(private = "file")
 // A RULE'S WHEN gets a window of its own, seeded into the same condition slots a step's condition uses
-// - so ed_condition_params can be handed either one without knowing which it got.
+// - so a condition editor can be handed either one without knowing which it got.
+@(private = "file")
 ed_seed_condition_text_buffers :: proc(text_buffers: [][ED_TEXT_BUFFER_SIZE]u8, condition: Script_Condition) {
   if len(text_buffers) < ED_TEXT_BUFFERS_PER_STEP {
     return
@@ -2350,6 +2586,10 @@ ed_seed_condition_text_buffers :: proc(text_buffers: [][ED_TEXT_BUFFER_SIZE]u8, 
   }
 }
 
+// One step's owned strings into one ED_TEXT_BUFFERS_PER_STEP-sized window: the action's two strings
+// first, then the condition's rows, then the until's - the layout ED_TEXT_CONDITION / ED_TEXT_UNTIL
+// name, and the one place it is written down.
+@(private = "file")
 ed_seed_step_text_buffers :: proc(text_buffers: [][ED_TEXT_BUFFER_SIZE]u8, s: Script_Step) {
   if len(text_buffers) < ED_TEXT_BUFFERS_PER_STEP {
     return
@@ -2364,14 +2604,6 @@ ed_seed_step_text_buffers :: proc(text_buffers: [][ED_TEXT_BUFFER_SIZE]u8, s: Sc
     panel_buf_set(text_buffers[ED_TEXT_UNTIL + i * 2][:], us[0])
     panel_buf_set(text_buffers[ED_TEXT_UNTIL + i * 2 + 1][:], us[1])
   }
-}
-
-// Copy the selected step's owned strings into the widget buffers. Editing writes straight back into
-// the step, so this only has to run when the step - or the block occupying it - changes underneath.
-@(private = "file")
-ed_seed_buffers :: proc(ed: ^Gui_Editor, s: ^Script_Step) {
-  ed_seed_step_text_buffers(ed.text_buffers[:], s^)
-  ed.text_buffers_for_node = s.id
 }
 
 
