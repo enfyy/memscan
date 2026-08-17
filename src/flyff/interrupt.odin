@@ -419,6 +419,38 @@ bhv_rule_count :: proc(name: string) -> int {
   return versioned ? n : 0
 }
 
+// Why an armed row cannot fire RIGHT NOW, or "" when nothing is stopping it.
+//
+// `ok` above is a LOAD flag - the document parsed and the row was armed - and a row can load perfectly
+// and still be dead. `window_open` is the case that made this worth printing: without the window tree
+// pinned it answers "no" for ever (wnd_title_on_screen returns false on an unpinned wndroot_rva), which
+// from the outside is indistinguishable from "the window has not appeared yet". A watchdog that is
+// silently a no-op is the worst thing a watchdog can be, so the list says so.
+//
+// COMPUTED AT THE PRINT, and deliberately never cached into `ok`. armed_watcher_reload runs before
+// attach (module.odin re-arms from the cfg on every attach, and session_init before that), so an
+// answer taken then is about the wrong moment - and a row disabled at arm time for a reason that
+// clears the instant you attach would be worse than the silence this is here to break.
+armed_watcher_unavailable :: proc(session: ^Session, g: ^Armed_Watcher) -> string {
+  // The row's WHEN first: it is what decides whether the thing ever fires, and rules_check_avail only
+  // looks at a rule's steps.
+  for row in 0 ..< condition_row_count(g.condition) {
+    event := condition_row(g.condition, row)
+    def := event_def(event.kind)
+    if def == nil {
+      continue
+    }
+    if ok, why := script_block_gate(session, def.avail, def.not_built, def.not_built_why); !ok {
+      return fmt.tprintf("%s: %s", def.name, why)
+    }
+  }
+  // Then what it would DO, through the same gate every other surface asks.
+  if problems := script_check_avail(session, g.steps[:]); len(problems) > 0 {
+    return problems[0]
+  }
+  return ""
+}
+
 armed_watcher_print_list :: proc(session: ^Session) {
   fmt.println("always on (read above whatever else is running):")
   if session.armed_watcher_count == 0 {
@@ -428,6 +460,9 @@ armed_watcher_print_list :: proc(session: ^Session) {
     g := &session.armed_watchers[i]
     if g.ok {
       fmt.printfln("  ON   %-16s on %-28s fired %d time(s)", g.doc, armed_watcher_condition_text(g.condition), g.fires)
+      if why := armed_watcher_unavailable(session, g); why != "" {
+        fmt.printfln("       ^ cannot fire right now - %s", why)
+      }
     } else {
       fmt.printfln("  BAD  %-16s %s", g.doc, g.why)
     }
@@ -461,6 +496,9 @@ cli_status_interrupts :: proc(session: ^Session) {
     g := &session.armed_watchers[i]
     if g.ok {
       fmt.printfln("    %-16s on %-28s fired %d", g.doc, armed_watcher_condition_text(g.condition), g.fires)
+      if why := armed_watcher_unavailable(session, g); why != "" {
+        fmt.printfln("      ^ cannot fire right now - %s", why)
+      }
     } else {
       fmt.printfln("    %-16s NOT USABLE - %s", g.doc, g.why)
     }

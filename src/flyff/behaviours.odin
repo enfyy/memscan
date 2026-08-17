@@ -67,6 +67,14 @@ SEED_BEHAVIOURS := [?]Behaviour_Def {
     route = "towernpc",
     ignore_collision = true,
   },
+  {
+    name = "verification",
+    blurb = "Watchdog: beep and put a red banner up when the server's 'Verification' window appears over the client. " +
+    "ARM IT WITH 'alwayson on verification' rather than running it - it is meant to sit above whatever you are " +
+    "farming, and it never touches the farm. Needs the window tree pinned ('findwnd', or 'setup <name>'), and " +
+    "does nothing at all without it.",
+    build = bh_verification_watch,
+  },
 }
 
 // The VERIFICATION set. Both run with nothing attached and end at a documented set of variables, which
@@ -346,6 +354,36 @@ bh_tower_relog :: proc(b: ^Rule_Builder) {
   rule_step(b, do_wait(0.5))
   rule_step(b, do_npc_run("tower_b6"))
   rule_step(b, do_stop())
+}
+
+// THE VERIFICATION WATCHDOG. Shout when the server puts its anti-bot window up. (Nothing to do with the
+// test fixtures below, which this file has always called "the verification behaviours" - this one is a
+// behaviour you actually arm.)
+//
+// IT IS ARMED, NOT RUN. `alwayson on verification` puts this row above whatever is farming, where
+// globals_tick reads it every tick whether something is running or not. Running it with `script run`
+// would work, but it would be the only thing running, which is the opposite of the point.
+//
+// ONE ROW AND NOTHING ELSE, because noticing is the whole job: the alert is a `start`-only step, so the
+// behaviour underneath is suspended for exactly one tick and then resumes mid-flight. Anything more
+// here - stopping, logging out, pressing at the window - is a decision about YOUR account that a
+// watchdog has no business making on its own.
+//
+// EDGE-TRIGGERED, so it fires once per appearance rather than once per tick. globals_tick forces that
+// on any armed row whatever it says, but `fire_on_edge` is set anyway so the file is honest if it is
+// ever run directly: level-triggered, a window that stays up would restart the envelope and beep at
+// tick rate for as long as it was there.
+//
+// THE BEEP IS THE POINT, not the banner. The banner is drawn on the radar window, and the case this
+// exists for is the one where you are not looking at it - alert's own `beep` flag is a MessageBeep, the
+// only half that still reaches you with the radar shut. 30 seconds because a fade is kinder than a
+// banner that has to be dismissed, and long enough to still be up if you were only in the next room.
+//
+// The title is a case-insensitive SUBSTRING, so "Verification", "Verification Code" and "Bot
+// Verification" all match. It is a plain argument: retune it in the editor if the server renames it.
+bh_verification_watch :: proc(b: ^Rule_Builder) {
+  rule_row(b, "The verification window is up", all(window_open("Verification")), fire_on_edge = true)
+  rule_step(b, do_alert("VERIFICATION WINDOW", "danger", 30, beep = true))
 }
 
 // ===========================================================================
