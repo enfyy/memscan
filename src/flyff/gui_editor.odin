@@ -937,12 +937,18 @@ editor_header :: proc(ps: ^Panel_State, ed: ^Gui_Editor, f: ^Gui_Frame, problems
   // "read the list every tick" has no end condition - and every list is armable, so neither question
   // has two answers to pick between any more.
 
-  // What the BEHAVIOUR is, rather than what it does: description, route, collision. One button, because
-  // three settings that belong to the document and to no rule in particular do not earn a permanent
-  // panel next to the rules they are not part of.
+  // What the BEHAVIOUR is, rather than what it does: identity, route, and the farming settings it states
+  // for itself. One button, because settings that belong to the document and to no rule in particular do
+  // not earn a permanent panel next to the rules they are not part of.
+  //
+  // A LATCH, not an OpenPopup: the page is drawn by gui_settings_page down in editor_window, and a popup
+  // id comes off the id stack of the window that opens it. This header runs inside no popup, so the two
+  // ids agreed anyway - but the latch is what the chips in editor_context_strip use, and one way in is
+  // the point. (This line was the bug: it opened "##edsettings", the id of the four-item popup the page
+  // replaced, so the gear silently did nothing at all.)
   imgui.SameLine(0, px(12))
-  if gui_icon_button("edsettings", ICON_SETTINGS, false, "Behaviour settings - description, route, collision") {
-    imgui.OpenPopup("##edsettings")
+  if gui_icon_button("edsettings", ICON_SETTINGS, false, "Behaviour settings - identity, route, and how it farms") {
+    ed.settings_open = true
   }
 
   imgui.SameLine(0, px(6))
