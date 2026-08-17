@@ -565,6 +565,7 @@ script_cmd_run_rules :: proc(session: ^Session, doc: ^Behaviour_Doc) {
   if len(doc.rules) == 0 {
     fmt.eprintfln("script run: '%s' has no rules, so there is nothing to run.", label)
     fmt.eprintln("  a behaviour is a list of WHEN <condition> DO <steps> - give it at least one row.")
+    script_run_refused(session, "nothing to run - it has no rules")
     behaviour_doc_free(doc)
     return
   }
@@ -575,6 +576,13 @@ script_cmd_run_rules :: proc(session: ^Session, doc: ^Behaviour_Doc) {
       fmt.eprintfln("  %s", p)
     }
     fmt.eprintln("  'script blocks' shows the whole catalog and what each missing one needs.")
+    // The first reason, plus how many others there are - a banner is one line and the first missing
+    // pin is usually the only one you act on.
+    why := problems[0]
+    if len(problems) > 1 {
+      why = fmt.tprintf("%s  (+%d more)", problems[0], len(problems) - 1)
+    }
+    script_run_refused(session, why)
     behaviour_doc_free(doc)
     return
   }
@@ -595,16 +603,45 @@ script_cmd_run_rules :: proc(session: ^Session, doc: ^Behaviour_Doc) {
   }
 }
 
+// A REFUSED RUN HAS TO BE VISIBLE WITHOUT A CONSOLE.
+//
+// Every refusal above explains itself on stderr, and the shipped build is `-subsystem:windows` - there
+// is no console for it to land in. Three GUI controls enqueue `script run` (the editor's play button and
+// two in the browser), so pressing any of them looked exactly like nothing happening: the editor
+// reported "saved" and then silence. That is the worst failure mode a run can have, because the obvious
+// reading is that the tool is broken rather than that a pin is missing.
+//
+// Routed through the alert channel rather than each button's own status line, for the same reason
+// `alert` exists at all: it is the one thing that can say something with the console gone, and doing it
+// HERE means the REPL, the play button and both browser buttons are all covered by one path that cannot
+// disagree with the check it reports on. `warn`, not `danger` - nothing is broken and nothing is
+// running, a pin is missing - and no beep, because you are looking at the screen you just clicked.
+@(private = "file")
+script_run_refused :: proc(session: ^Session, why: string) {
+  alert_show(session, .Warn, fmt.tprintf("run refused: %s", why), SCRIPT_REFUSED_HOLD_NS, false)
+}
+
+// Long enough to read a block name and a reason, short enough that it is gone before you have fixed it.
+SCRIPT_REFUSED_HOLD_NS :: i64(8 * time.Second)
+
 // Every block a rule list would run, checked for availability before it starts. The []Script_Step twin
 // is script_check_avail; this is the same question asked rule by rule.
+//
+// NOTE, and it is a real gap: this walks each rule's STEPS, so a step's action and its own if/until are
+// gated, but a RULE's `when` is not. A rule whose condition needs a pin nobody has run therefore starts
+// happily and simply never fires. The editor's play button already counts those (ed_run_blockers) and
+// warns on the button, which is why the two counts differ - deliberately, for now: making this refuse
+// on them too would stop runs that work today, and belongs in its own change.
+// ONE FLAT LIST, not one call per rule. script_check_avail de-duplicates by block kind WITHIN a call,
+// so asking it rule by rule reported a block once per rule that mentions it: `auto` came back with
+// "9 block(s) that aren't available yet" listing press_key, target, npc_run and patrol twice each when
+// five distinct blocks were missing. The count is now the number of things to go and fix.
 rules_check_avail :: proc(session: ^Session, rules: []Rule) -> [dynamic]string {
-  out := make([dynamic]string, context.temp_allocator)
+  steps := make([dynamic]Script_Step, context.temp_allocator)
   for rule in rules {
-    for problem in script_check_avail(session, rule.steps[:]) {
-      append(&out, problem)
-    }
+    append(&steps, ..rule.steps[:])
   }
-  return out
+  return script_check_avail(session, steps[:])
 }
 
 // --- validation ----------------------------------------------------------------------------------
