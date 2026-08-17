@@ -256,7 +256,8 @@ ed_open_card :: proc(ed: ^Gui_Editor, id: Node_Id) {
   ed_sel_only(ed, id)
 }
 
-@(private = "file")
+// Package-visible, not file-private: the behaviour settings page (gui_settings.odin) reports a value it
+// could not parse through the same transient strip every other editor refusal uses.
 ed_msg :: proc(ed: ^Gui_Editor, text: string, bad: bool) {
   delete(ed.msg)
   ed.msg = strings.clone(text)
@@ -832,7 +833,7 @@ editor_window :: proc(ps: ^Panel_State, f: ^Gui_Frame) {
     // Both popups are opened from the header and drawn here, in the SAME window: a popup's id comes off
     // the current window's id stack, so an OpenPopup in one window and a BeginPopup in another silently
     // never appears (the same trap gui_fields.odin's header documents).
-    editor_settings_popup(ed)
+    gui_settings_page(ps, ed, f)
     editor_problems_popup(ed, problems)
   }
   imgui.End()
@@ -1936,128 +1937,6 @@ ed_win :: proc(window: [][ED_TEXT_BUFFER_SIZE]u8, lo, hi: int) -> [][ED_TEXT_BUF
   return window[lo:hi]
 }
 
-// BEHAVIOUR SETTINGS: what the behaviour IS, rather than what it does.
-//
-// A popup, because these are three facts about the whole document and they do not change while you are
-// authoring rules - which is exactly the shape of a thing that should be one click away rather than
-// permanently occupying a third of the window. They used to be a tab in a sidebar, next to a
-// per-selection inspector and a linter, three panels that had nothing to do with each other.
-@(private = "file")
-editor_settings_popup :: proc(ed: ^Gui_Editor) {
-  if ed.settings_open {
-    imgui.OpenPopup("##edsettings")
-    ed.settings_open = false
-  }
-  imgui.SetNextWindowSize({px(420), 0})
-  if !imgui.BeginPopup("##edsettings") {
-    return
-  }
-  defer imgui.EndPopup()
-
-  imgui.SeparatorText("Description")
-  if ed.desc_buffer_for != ed.doc.name {
-    panel_buf_set(ed.desc_buffer[:], ed.doc.desc)
-    ed.desc_buffer_for = strings.clone(ed.doc.name, context.temp_allocator)
-  }
-  imgui.SetNextItemWidth(-1)
-  if imgui.InputTextWithHint("##eddesc", "one line: what does this behaviour do?", cstring(raw_data(ed.desc_buffer[:])), len(ed.desc_buffer)) {
-    delete(ed.doc.desc)
-    ed.doc.desc = strings.clone(strings.trim_space(panel_buf_str(ed.desc_buffer[:])))
-    ed.dirty = true
-  }
-  if imgui.IsItemActivated() {
-    ed_snapshot(ed)
-  }
-  if imgui.IsItemHovered() {
-    imgui.SetTooltip("Shown next to this behaviour's name in the browser. Without one, its tile is a bare filename.")
-  }
-
-  // THE ROUTE. Beside the rules rather than inside them, because a route is the one genuinely ORDERED
-  // thing in this domain and it already has a better editor than any list could be - you draw it on the
-  // map. `patrol` walks whatever is named here, one stop per turn, so anything more urgent gets its go
-  // between stops.
-  imgui.Dummy({0, px(8)})
-  imgui.SeparatorText("Route")
-  routes := waypoint_list_names()
-  label := ed.doc.route == "" ? cstring("(none)") : fmt.ctprintf("%s", ed.doc.route)
-  imgui.SetNextItemWidth(-1)
-  if imgui.BeginCombo("##edroute", label) {
-    if imgui.Selectable("(none)", ed.doc.route == "") {
-      ed_snapshot(ed)
-      delete(ed.doc.route)
-      ed.doc.route = strings.clone("")
-      ed.dirty = true
-    }
-    for name in routes {
-      if imgui.Selectable(fmt.ctprintf("%s", name), name == ed.doc.route) {
-        ed_snapshot(ed)
-        delete(ed.doc.route)
-        ed.doc.route = strings.clone(name)
-        ed.dirty = true
-      }
-    }
-    imgui.EndCombo()
-  }
-  imgui.PushStyleColorImVec4(.Text, tint(COL_TEXT_DIM, 0.85))
-  if len(routes) == 0 {
-    imgui.TextWrapped("No saved routes. Draw one on the radar (mode W), then 'waypoints save <name>'.")
-  } else {
-    imgui.TextWrapped("The waypoint set a 'patrol' step walks. Drawn on the radar, saved with 'waypoints save <name>'.")
-  }
-  imgui.PopStyleColor(1)
-
-  // THE FENCE. Same shape as the route above and for the same reason: the area the behaviour is allowed
-  // to work in is drawn on the map, not written in a list. Applied when the run starts and PUT BACK when
-  // it ends, so carrying one costs you nothing the next time you run something else.
-  imgui.Dummy({0, px(8)})
-  imgui.SeparatorText("Area")
-  fences := fence_list_names()
-  fence_label := ed.doc.fence == "" ? cstring("(anywhere)") : fmt.ctprintf("%s", ed.doc.fence)
-  imgui.SetNextItemWidth(-1)
-  if imgui.BeginCombo("##edfence", fence_label) {
-    if imgui.Selectable("(anywhere)", ed.doc.fence == "") {
-      ed_snapshot(ed)
-      delete(ed.doc.fence)
-      ed.doc.fence = strings.clone("")
-      ed.dirty = true
-    }
-    for name in fences {
-      if imgui.Selectable(fmt.ctprintf("%s", name), name == ed.doc.fence) {
-        ed_snapshot(ed)
-        delete(ed.doc.fence)
-        ed.doc.fence = strings.clone(name)
-        ed.dirty = true
-      }
-    }
-    imgui.EndCombo()
-  }
-  imgui.PushStyleColorImVec4(.Text, tint(COL_TEXT_DIM, 0.85))
-  if len(fences) == 0 {
-    imgui.TextWrapped("No saved areas. Draw one on the map (the zone tool, E) and press Save there.")
-  } else {
-    imgui.TextWrapped("Never target or walk outside this area while the behaviour runs. Your own fence is restored when it stops.")
-  }
-  imgui.PopStyleColor(1)
-
-  imgui.Dummy({0, px(8)})
-  imgui.SeparatorText("Collision")
-  ignore := ed.doc.settings.reach_gate == .Off
-  if imgui.Checkbox("ignore collision##edcoll", &ignore) {
-    ed_snapshot(ed)
-    // Unticking means .Inherit, not .On: "check the path" is asking for the normal behaviour, which is
-    // whatever `reachgate` says, rather than an insistence that overrules it.
-    ed.doc.settings.reach_gate = ignore ? .Off : .Inherit
-    ed.dirty = true
-  }
-  if imgui.IsItemHovered() {
-    imgui.SetTooltip(
-      "Pick and approach monsters without checking the path is clear. For a map whose floor props do not " +
-      "really block - most dungeons. Everywhere else it will happily walk you into a wall.",
-    )
-  }
-  imgui.Dummy({0, px(4)})
-}
-
 // THE LINTER'S VERDICT, behind the badge that counts it. Same rows it always had - every one jumps to
 // the rule it is about - hosted by the thing that told you there was something to read.
 @(private = "file")
@@ -2166,6 +2045,44 @@ ed_action_editor :: proc(ed: ^Gui_Editor, s: ^Script_Step, f: ^Gui_Frame, text_b
   imgui.TextWrapped("%s", fmt.ctprintf("%s", cur.blurb))
   imgui.PopStyleColor(1)
   ed_params(ed, s, "act", cur.params, &s.action.nums, &s.action.strs, text_buffers, f)
+  ed_reads_row(ed, cur.reads)
+}
+
+// WHICH SETTINGS REACH THIS STEP - the reverse of the settings page's "affects" row, off the same
+// `reads` declaration, so the two are the same fact read from either end.
+//
+// This is the direction a person actually arrives from. Nobody opens a settings page wondering what
+// density_min_gain touches; they look at a `kill` that is behaving oddly and want to know what else
+// gets a say in it. Without this the answer is only reachable by reading all ten options to see which
+// ones name this block.
+@(private = "file")
+ed_reads_row :: proc(ed: ^Gui_Editor, reads: bit_set[Setting_Id]) {
+  if reads == {} {
+    return
+  }
+  imgui.Dummy({0, px(4)})
+  imgui.PushStyleColorImVec4(.Text, COL_TEXT_DIM)
+  imgui.TextUnformatted("also steered by")
+  imgui.PopStyleColor(1)
+  for id in Setting_Id {
+    if id == .None || id not_in reads {
+      continue
+    }
+    def := setting_def(id)
+    if def == nil {
+      continue
+    }
+    imgui.SameLine(0, px(4))
+    if gui_chip(
+      fmt.ctprintf("edrd%v", id),
+      fmt.ctprintf("%s", def.name),
+      COL_TEXT_DIM,
+      false,
+      fmt.ctprintf("%s\n\nClick to open the behaviour's settings.", def.help),
+    ) {
+      ed.settings_open = true
+    }
+  }
 }
 
 
@@ -2305,6 +2222,7 @@ ed_condition_row_editor :: proc(ed: ^Gui_Editor, s: ^Script_Step, event: ^Script
   imgui.TextWrapped("%s", fmt.ctprintf("%s", def.blurb))
   imgui.PopStyleColor(1)
   ed_params(ed, s, id, def.params, &event.nums, &event.strs, text_buffers, f)
+  ed_reads_row(ed, def.reads)
 }
 
 // ONE renderer for every block's arguments, driven by its []Param_Spec. That is what makes adding a

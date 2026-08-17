@@ -456,12 +456,8 @@ behaviour_setting_text :: proc(s: Behaviour_Settings, id: Setting_Id) -> string 
     }
     return ""
   }
-  // A float with no trailing zeros: whole numbers lose the ".0" entirely, the rest keep two places.
   num :: proc(v: f64) -> string {
-    if v == f64(int(v)) {
-      return fmt.tprintf("%d", int(v))
-    }
-    return fmt.tprintf("%.2f", v)
+    return setting_num_text(v)
   }
   switch id {
   // The float cases go through num, which drops a trailing ".0" - this string is what the .bhv WRITER
@@ -691,6 +687,35 @@ setting_num_session_global :: proc(session: ^Session, id: Setting_Id) -> f64 {
   return 0
 }
 
+// Your configured value for every setting, for the frame snapshot the draw phase reads. Deliberately
+// the GLOBAL tier only: the page draws what a behaviour would fall back to, and mixing the running
+// behaviour's overrides in here would make the editor's "as configured" hint change depending on what
+// happened to be farming at the time.
+settings_snapshot_yours :: proc(session: ^Session) -> (out: [Setting_Id]f64) {
+  for id in Setting_Id {
+    if id == .None {
+      continue
+    }
+    out[id] = setting_num_session_global(session, id)
+  }
+  return
+}
+
+// A behaviour-tier toggle's raw state, for a UI that has to distinguish all three.
+behaviour_setting_toggle :: proc(s: Behaviour_Settings, id: Setting_Id) -> Setting_Toggle {
+  #partial switch id {
+  case .Density:
+    return s.density
+  case .Reach_Gate:
+    return s.reach_gate
+  case .Stuck_Recovery:
+    return s.stuck_recovery
+  case .Preselect:
+    return s.preselect
+  }
+  return .Inherit
+}
+
 settings_effective_text :: proc(session: ^Session, id: Setting_Id) -> string {
   def := setting_def(id)
   if def == nil {
@@ -710,10 +735,28 @@ settings_effective_text :: proc(session: ^Session, id: Setting_Id) -> string {
 // value rather than like a float being a float.
 setting_value_text :: proc(value: f64, def: ^Setting_Def) -> string {
   unit := def == nil || def.unit == "" ? "" : fmt.tprintf(" %s", def.unit)
+  return fmt.tprintf("%s%s", setting_num_text(value), unit)
+}
+
+// A float as short as it can honestly be: no decimal point on a whole number, and no trailing zeros on
+// anything else.
+//
+// The trailing-zero trim is not cosmetic - this is the text the .bhv WRITER emits, so `%.2f` alone
+// would turn a file's `set melee_range 4.5` into `set melee_range 4.50` on its next save. Harmless to
+// re-read, but it means the round-trip is not a fixed point, and the selftest that compares set-then-
+// read-back is what caught it.
+setting_num_text :: proc(value: f64) -> string {
   if value == f64(int(value)) {
-    return fmt.tprintf("%d%s", int(value), unit)
+    return fmt.tprintf("%d", int(value))
   }
-  return fmt.tprintf("%.2f%s", value, unit)
+  s := fmt.tprintf("%.2f", value)
+  for len(s) > 0 && s[len(s) - 1] == '0' {
+    s = s[:len(s) - 1]
+  }
+  if len(s) > 0 && s[len(s) - 1] == '.' {
+    s = s[:len(s) - 1]
+  }
+  return s
 }
 
 // ===========================================================================

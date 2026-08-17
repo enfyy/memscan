@@ -291,6 +291,11 @@ Gui_Frame :: struct {
   worldscan_ready: bool,
   // tunables shown in a dialog
   attack_range:  f32,
+  // YOUR configured value for every setting, snapshotted while locked. The behaviour settings page
+  // needs these to show "as configured (3 u)" under a field it is leaving blank, and the draw phase
+  // may not touch `session` to ask. A fixed array of f64, so it is POD and copies with the frame; a
+  // toggle is 0 or 1. See settings.odin.
+  settings_yours: [Setting_Id]f64,
   // fence menu
   fence_active:  bool,
   fence_shapes:  int,

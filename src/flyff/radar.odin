@@ -2651,6 +2651,7 @@ cli_radar :: proc(session: ^Session, args: []string) {
       // popup's "needs 'worldscan'" note cannot disagree with whether the relief actually renders.
       worldscan_ready = terrain_ready(session),
       attack_range  = L.attack_range,
+      settings_yours = settings_snapshot_yours(session),
       fence_active  = session.fence.active,
       fence_shapes  = len(session.fence.shapes),
       fence_name    = strings.clone(session.fence.name, context.temp_allocator),
