@@ -111,6 +111,11 @@ Setting_Def :: struct {
   // The flyff.cfg key and the `set` key, so `settings melee_range` and `set melee_range 4` name the
   // same thing. Behaviour-tier settings reuse it as their `.bhv` line key.
   name:  string,
+  // The command that changes YOUR value, when it is not spelled like the key. Every toggle predates
+  // this table and got a bare command of its own (`reachgate`, not `reach_gate`), so printing the key
+  // as if it were the command hands out advice that does not work. "" means the key IS the command
+  // for a toggle, or that it is a numeric key set through `set <name> <value>`.
+  cmd:   string,
   title: string,
   help:  string,
   tier:  Setting_Tier,
@@ -181,7 +186,7 @@ SETTINGS := [?]Setting_Def {
     "denser packs' is off.",
   },
   {
-    id = .Reach_Gate, name = "reach_gate", title = "Check the path is clear", tier = .Behaviour, kind = .Toggle,
+    id = .Reach_Gate, name = "reach_gate", cmd = "reachgate", title = "Check the path is clear", tier = .Behaviour, kind = .Toggle,
     help = "Skip monsters the collision oracle says you cannot walk to, instead of taking them and relying on " +
     "the stuck watch to notice. Turn it OFF for a map whose floor props do not really block - most dungeons - " +
     "where the gate excludes most of the room and the picker starves. Everywhere else, off will happily walk " +
@@ -640,7 +645,11 @@ settings_print_one :: proc(session: ^Session, def: ^Setting_Def) {
       fmt.printfln("  tier          : a behaviour may state its own; none is right now, so yours applies")
     }
     if def.kind == .Toggle {
-      fmt.printfln("  yours         : %s ('%s on|off')", setting_num_session_global(session, def.id) != 0 ? "on" : "off", def.name)
+      fmt.printfln(
+        "  yours         : %s ('%s on|off')",
+        setting_num_session_global(session, def.id) != 0 ? "on" : "off",
+        def.cmd != "" ? def.cmd : def.name,
+      )
     } else {
       fmt.printfln("  yours         : %s ('set %s <value>')", setting_value_text(setting_num_session_global(session, def.id), def), def.name)
     }
