@@ -239,9 +239,35 @@ lint_fence_reference :: proc(doc: ^Behaviour_Doc, out: ^[dynamic]Chart_Problem) 
 // "wander off", which is the exact bug the block was added to fix. Worth a warning rather than an
 // error: the route is a separate file that may not be written yet, and half-finished work is a normal
 // state to save in.
+// A BEHAVIOUR CAN WALK MORE THAN ONE ROUTE, so the names are checked against all of them. `patrol
+// <name>` switches the run onto that set, cursor and all (act_patrol_start), which is how one behaviour
+// says "walk the road to the shop, then walk back to the dungeon NPC" - two routes, neither of them the
+// document's. Checking only doc.route warned "this behaviour has no route" at exactly those behaviours,
+// which is both wrong and the kind of wrong that teaches people to ignore the linter.
+@(private = "file")
+lint_route_names :: proc(names: ^[dynamic]string, raw: string) {
+  name := strings.trim_space(raw)
+  if name == "" {
+    return
+  }
+  for existing in names {
+    if existing == name {
+      return
+    }
+  }
+  append(names, name)
+}
+
 @(private = "file")
 lint_route_references :: proc(doc: ^Behaviour_Doc, out: ^[dynamic]Chart_Problem) {
   uses := false
+  // A `patrol @where` picks its route out of a variable at run time. Nothing below can be proved then -
+  // not the stop names, and not even "there is a route at all" - so the whole check stands down rather
+  // than reporting a route it cannot see as missing.
+  unknowable := false
+  names := make([dynamic]string)
+  lint_route_names(&names, doc.route) // first, so it is the one named in a single-route message
+
   for rule in doc.rules {
     for i in 0 ..< condition_row_count(rule.condition) {
       #partial switch condition_row(rule.condition, i).kind {
@@ -250,34 +276,56 @@ lint_route_references :: proc(doc: ^Behaviour_Doc, out: ^[dynamic]Chart_Problem)
       }
     }
     for step in rule.steps {
-      if step.op == .Action && step.action.kind == .Route_Goto {
+      if step.op != .Action {
+        continue
+      }
+      #partial switch step.action.kind {
+      case .Route_Goto:
         uses = true
+      case .Patrol:
+        named := strings.trim_space(step.action.strs[0])
+        if strings.has_prefix(named, "@") {
+          unknowable = true
+        } else {
+          lint_route_names(&names, named) // "" means the document's, which is already in the list
+        }
       }
     }
   }
-  if !uses {
+  if !uses || unknowable {
     return
   }
-  if doc.route == "" {
+  if len(names) == 0 {
     append(out, Chart_Problem{
       level = .Warning,
       text  = "a rule asks where the route has got to, but this behaviour has no route",
-      hint  = "pick one in the behaviour settings (the gear), or the rule can never fire",
+      hint  = "pick one in the behaviour settings (the gear), name one on a 'patrol' step, or the rule can never fire",
     })
     return
   }
-  // Reading the file from the linter is the same call the browser and the editor already make off the
+  // Reading the files from the linter is the same call the browser and the editor already make off the
   // draw phase - a waypoints set is not session state and nothing holds a lock over it.
-  set, ok := waypoint_read(doc.route)
-  if !ok {
-    append(out, Chart_Problem{
-      level = .Warning,
-      text  = fmt.aprintf("this behaviour's route '%s' does not exist", doc.route),
-      hint  = "draw it on the radar (W) and 'waypoints save', or pick another in the behaviour settings",
-    })
+  sets := make([dynamic]Waypoint_Set)
+  loaded := make([dynamic]string)
+  defer for &set in sets {
+    waypoint_set_free(&set)
+  }
+  for name in names {
+    if set, ok := waypoint_read(name); ok {
+      append(&sets, set)
+      append(&loaded, name)
+    } else {
+      append(out, Chart_Problem{
+        level = .Warning,
+        text  = fmt.aprintf("this behaviour walks a route called '%s', which does not exist", name),
+        hint  = "draw it on the radar (W) and 'waypoints save', or correct the name",
+      })
+    }
+  }
+  if len(sets) == 0 {
     return
   }
-  defer waypoint_set_free(&set)
+  hint := fmt.aprintf("'waypoints load %s' then 'waypoints show' lists what it does have", loaded[0])
 
   for rule in doc.rules {
     for i in 0 ..< condition_row_count(rule.condition) {
@@ -292,18 +340,22 @@ lint_route_references :: proc(doc: ^Behaviour_Doc, out: ^[dynamic]Chart_Problem)
       #partial switch row.kind {
       case .At_Stop:
         what = "stop"
-        for point in set.waypoints {
-          if point.name == want {
-            found = true
-            break
+        search: for set in sets {
+          for point in set.waypoints {
+            if point.name == want {
+              found = true
+              break search
+            }
           }
         }
       case .In_Section:
         what = "section"
-        for point in set.waypoints {
-          if point.section == want {
-            found = true
-            break
+        search_sections: for set in sets {
+          for point in set.waypoints {
+            if point.section == want {
+              found = true
+              break search_sections
+            }
           }
         }
       case:
@@ -313,8 +365,8 @@ lint_route_references :: proc(doc: ^Behaviour_Doc, out: ^[dynamic]Chart_Problem)
         append(out, Chart_Problem{
           node  = rule.id,
           level = .Warning,
-          text  = fmt.aprintf("route '%s' has no %s called '%s', so this rule can never fire", doc.route, what, want),
-          hint  = fmt.aprintf("'waypoints load %s' then 'waypoints show' lists what it does have", doc.route),
+          text  = lint_route_missing(loaded[:], what, want, "so this rule can never fire"),
+          hint  = hint,
         })
       }
     }
@@ -328,16 +380,36 @@ lint_route_references :: proc(doc: ^Behaviour_Doc, out: ^[dynamic]Chart_Problem)
       if want == "" || strings.has_prefix(want, "@") {
         continue
       }
-      if _, found := waypoint_find(set, want); !found {
+      found := false
+      for set in sets {
+        if _, hit := waypoint_find(set, want); hit {
+          found = true
+          break
+        }
+      }
+      if !found {
         append(out, Chart_Problem{
           node  = step.id,
           level = .Warning,
-          text  = fmt.aprintf("route '%s' has no stop or section called '%s', so this step always fails", doc.route, want),
-          hint  = fmt.aprintf("'waypoints load %s' then 'waypoints show' lists what it does have", doc.route),
+          text  = lint_route_missing(loaded[:], "stop or section", want, "so this step always fails"),
+          hint  = hint,
         })
       }
     }
   }
+}
+
+// One route to blame reads as an accusation; several read as a search that came up empty. Both are
+// built here so the two shapes cannot drift apart.
+@(private = "file")
+lint_route_missing :: proc(loaded: []string, what, want, consequence: string) -> string {
+  if len(loaded) == 1 {
+    return fmt.aprintf("route '%s' has no %s called '%s', %s", loaded[0], what, want, consequence)
+  }
+  return fmt.aprintf(
+    "no route this behaviour walks (%s) has a %s called '%s', %s",
+    strings.join(loaded, ", "), what, want, consequence,
+  )
 }
 
 
