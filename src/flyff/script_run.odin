@@ -101,7 +101,11 @@ script_arm_event :: proc(ctx: ^Behaviour_Context, ev: Script_Event, st: ^Event_S
     armed    = true,
   }
   if def := event_def(ev.kind); def != nil && def.arm != nil {
+    // Named for the settings resolver's declaration check, like the action dispatch in
+    // script_rules.odin - an arm can read a setting to establish its baseline.
+    ctx.executing_event = ev.kind
     def.arm(ctx, ev, st)
+    ctx.executing_event = .None
   }
 }
 
@@ -112,7 +116,9 @@ script_event_fired :: proc(ctx: ^Behaviour_Context, ev: Script_Event, st: ^Event
   if def == nil || def.fired == nil {
     return false
   }
+  ctx.executing_event = ev.kind
   res := def.fired(ctx, ev, st)
+  ctx.executing_event = .None
   return ev.negate ? !res : res
 }
 
@@ -723,6 +729,7 @@ script_cmd_selftest :: proc(session: ^Session) {
   ladder_density_selftest()
   ladder_avoid_selftest()
   pull_best_selftest()
+  settings_selftest()
   script_selftest_alert()
   stats_selftest()
   death_watch_selftest()
@@ -1461,7 +1468,11 @@ script_cmd_ignore_collision :: proc(args: []string) {
     return // bhv_load already reported why
   }
   defer behaviour_doc_free(&doc)
-  want := !doc.ignore_collision
+  // `want` is "ignore collision", i.e. the reach gate OFF. Turning it back off means .Inherit rather
+  // than .On: "check collision again" is asking for the normal behaviour, which is whatever the user's
+  // own `reachgate` says - not an insistence that overrules them.
+  ignoring := doc.settings.reach_gate == .Off
+  want := !ignoring
   if len(args) >= 2 {
     switch args[1] {
     case "on", "yes", "1":
@@ -1473,11 +1484,11 @@ script_cmd_ignore_collision :: proc(args: []string) {
       return
     }
   }
-  if want == doc.ignore_collision {
+  if want == ignoring {
     fmt.printfln("script: '%s' already %s collision.", name, want ? "ignores" : "checks")
     return
   }
-  doc.ignore_collision = want
+  doc.settings.reach_gate = want ? .Off : .Inherit
   if !bhv_save(&doc) {
     return
   }

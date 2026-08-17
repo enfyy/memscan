@@ -50,6 +50,11 @@ module_dispatch :: proc(es: ^engine.Session, cmd: string, args: []string) -> (ha
   switch cmd {
   case "auto":
     cli_auto(s, args)
+  // ONE PLACE TO SEE ALL OF THEM: every option, what it resolves to right now, which tier that came
+  // from, and - derived from the block catalog, so it cannot go stale - exactly which blocks it
+  // affects. The individual toggles below still exist; this is the map they were missing.
+  case "settings", "options":
+    cli_settings(s, args)
   // The farm toggles. See the block atop autofarm.odin for why these are settings rather than
   // arguments on `kill`: they describe the map and the moment, not the behaviour.
   case "density":

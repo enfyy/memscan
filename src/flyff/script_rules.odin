@@ -343,7 +343,9 @@ rule_steps_run :: proc(ctx: ^Behaviour_Context, steps: []Script_Step, pc: ^int, 
     advance :: proc(ctx: ^Behaviour_Context, step: ^Script_Step, pc: ^int, entered: ^bool) {
       if step.op == .Action {
         if def := action_def(step.action.kind); def != nil && def.exit != nil {
+          ctx.executing_action = step.action.kind
           def.exit(ctx, step)
+          ctx.executing_action = .None
         }
       }
       ctx.session.script.steps_done += 1
@@ -368,7 +370,12 @@ rule_steps_run :: proc(ctx: ^Behaviour_Context, steps: []Script_Step, pc: ^int, 
           entered^ = false
           return .Aborted
         }
-        switch def.start(ctx, step) {
+        // Name the block for the settings resolver's declaration check, and unname it after - a read
+        // that happens outside a block body is not checked against anything. See settings.odin.
+        ctx.executing_action = step.action.kind
+        start_status := def.start(ctx, step)
+        ctx.executing_action = .None
+        switch start_status {
         case .Failed:
           script_trace(ctx.session, step.id, .Note, "failed to start -> rule aborted")
           advance(ctx, step, pc, entered)
@@ -394,7 +401,10 @@ rule_steps_run :: proc(ctx: ^Behaviour_Context, steps: []Script_Step, pc: ^int, 
         advance(ctx, step, pc, entered)
         continue
       }
-      switch def.poll(ctx, step) {
+      ctx.executing_action = step.action.kind
+      poll_status := def.poll(ctx, step)
+      ctx.executing_action = .None
+      switch poll_status {
       case .Done:
         advance(ctx, step, pc, entered)
       case .Failed:
@@ -432,7 +442,9 @@ rule_steps_exit :: proc(ctx: ^Behaviour_Context, steps: []Script_Step, pc: int, 
   }
   if pc >= 0 && pc < len(steps) && steps[pc].op == .Action {
     if def := action_def(steps[pc].action.kind); def != nil && def.exit != nil {
+      ctx.executing_action = steps[pc].action.kind
       def.exit(ctx, &steps[pc])
+      ctx.executing_action = .None
     }
   }
   entered^ = false
@@ -483,7 +495,7 @@ rules_finish_current :: proc(ctx: ^Behaviour_Context, how: string, aborted: bool
 // watcher partition, a region build per watcher, a borrowed-watcher attach, a global-interrupt hoist,
 // an id-to-index resolve over every edge, and an entry-node search. All of it existed to make a graph
 // RUNNABLE; a list is runnable as it stands, so this is a dozen field assignments and one loop.
-rules_begin :: proc(session: ^Session, name: string, rules: [dynamic]Rule, route := "", ignore_collision := false, fence := "") {
+rules_begin :: proc(session: ^Session, name: string, rules: [dynamic]Rule, route := "", settings := Behaviour_Settings{}, fence := "") {
   script_run_free(&session.script)
   run := &session.script
   run.rules = rules
@@ -517,7 +529,7 @@ rules_begin :: proc(session: ^Session, name: string, rules: [dynamic]Rule, route
       }
     }
   }
-  run.ignore_collision = ignore_collision
+  run.settings = settings
   run.active = true
   run.active_rule = -1
   run.rule_depth = 0
@@ -570,9 +582,9 @@ script_cmd_run_rules :: proc(session: ^Session, doc: ^Behaviour_Doc) {
   doc.rules = nil // handed to the run; behaviour_doc_free must not take it too
   route := strings.clone(doc.route, context.temp_allocator)
   fence := strings.clone(doc.fence, context.temp_allocator)
-  ignore_collision := doc.ignore_collision
+  settings := doc.settings // POD, so it survives the free below by value
   behaviour_doc_free(doc)
-  rules_begin(session, label, rules, route, ignore_collision, fence)
+  rules_begin(session, label, rules, route, settings, fence)
   if session.script.active {
     fmt.printfln(
       "script: '%s' started - %d rule(s)%s%s.",
@@ -1057,6 +1069,10 @@ ignore_collision
 version 2
 route zz_selftest_route
 fence zz_selftest_fence
+set melee_range 4.5
+set attack_rate_ms 250
+set density on
+set preselect off
 rule 1 while
   name a rule has to exist or the file will not load
   when always
@@ -1093,8 +1109,34 @@ node 31 action
       fmt.eprintfln("  FAIL: the fence did not survive a load - got '%s'", doc.fence)
       fails += 1
     }
-    if !doc.ignore_collision {
-      fmt.eprintln("  FAIL: ignore_collision did not survive a load")
+    if doc.settings.reach_gate != .Off {
+      fmt.eprintln("  FAIL: ignore_collision did not survive a load as reach_gate .Off")
+      fails += 1
+    }
+    // THE BEHAVIOUR TIER, one of each shape: a float, an int, and a toggle in BOTH directions. The two
+    // toggle directions matter more than they look - .On and .Off are distinguishable only if the
+    // parser keeps them apart, and a reader that collapsed either onto "present" would pass a test that
+    // only ever stated one of them.
+    if doc.settings.melee_range != 4.5 {
+      fmt.eprintfln("  FAIL: 'set melee_range 4.5' did not survive a load - got %v", doc.settings.melee_range)
+      fails += 1
+    }
+    if doc.settings.attack_rate_ms != 250 {
+      fmt.eprintfln("  FAIL: 'set attack_rate_ms 250' did not survive a load - got %v", doc.settings.attack_rate_ms)
+      fails += 1
+    }
+    if doc.settings.density != .On {
+      fmt.eprintfln("  FAIL: 'set density on' did not survive a load - got %v", doc.settings.density)
+      fails += 1
+    }
+    if doc.settings.preselect != .Off {
+      fmt.eprintfln("  FAIL: 'set preselect off' did not survive a load - got %v", doc.settings.preselect)
+      fails += 1
+    }
+    // Anything NOT stated has to come back as inherit, or a behaviour would silently acquire opinions
+    // about every knob it never mentioned - the exact failure the zero-value convention exists to stop.
+    if doc.settings.stuck_recovery != .Inherit || doc.settings.step_spread != 0 || doc.settings.density_min_gain != 0 {
+      fmt.eprintln("  FAIL: a setting the file never stated came back as an override")
       fails += 1
     }
     // AND THAT THE WRITER EMITS THEM. The round-trip below compares the writer against ITSELF, so a
@@ -1111,6 +1153,14 @@ node 31 action
       "route zz_selftest_route",
       "fence zz_selftest_fence",
       "ignore_collision",
+      // The behaviour tier, on the produced TEXT for the reason this whole list exists: a writer that
+      // dropped these would round-trip against itself perfectly. `set preselect off` doubles as the
+      // check that an override whose value is falsey is still WRITTEN - the tempting `if value` guard
+      // would silently drop exactly the settings someone turned off on purpose.
+      "set melee_range 4.5",
+      "set attack_rate_ms 250",
+      "set density on",
+      "set preselect off",
       "do route_goto 'zz selftest pocket'",
       "until not aggro 30",
       // The AoE-farm arguments, every one of them a trailing optional slot on a block that shipped

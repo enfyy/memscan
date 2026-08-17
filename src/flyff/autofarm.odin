@@ -925,25 +925,25 @@ hunt_steering_on :: proc(session: ^Session) -> bool {
 // THE question every collision check asks: should the proactive reach gate run at all right now?
 //
 // Three ways it can be off, and they are genuinely different things:
-//   - session.reach_gate_on   - TURNED OFF BY YOU, for the session: `reachgate off`. The blunt override,
-//                               persisted in flyff.cfg. It outranks the other two because it is the one
-//                               a person typed.
-//   - hunt_steering_on        - INFERRED from the behaviour: it side-steps, so it must be allowed to pick
-//                               mobs it cannot currently walk to
-//   - script.ignore_collision - DECLARED by the chart: on this map the gate is simply wrong. Props a
-//                               character walks straight over still produce collider boxes, and
-//                               compute_reach cannot tell those from a wall, so a floor full of them
-//                               excludes the room and the ladder starves.
+//   - the `reach_gate` SETTING   - turned off either for the session (`reachgate off`, persisted in
+//                                  flyff.cfg) or by the behaviour, which states it because on this map
+//                                  the gate is simply wrong: props a character walks straight over
+//                                  still produce collider boxes, compute_reach cannot tell those from a
+//                                  wall, and a floor full of them excludes the room and starves the
+//                                  ladder. The behaviour's word wins while it runs - see settings.odin.
+//                                  (This is the setting a `.bhv` still spells `ignore_collision`.)
+//   - hunt_steering_on           - INFERRED from the behaviour: it side-steps, so it must be allowed to
+//                                  pick mobs it cannot currently walk to
 //
 // Every collision check goes through here, so the two cannot disagree and a new consumer cannot
-// accidentally honour only one of them. Inert with no behaviour running:
-// script.ignore_collision is false whenever session.script is not a run that declared it.
+// accidentally honour only one of them. Inert with no behaviour running: the behaviour tier is all-zero
+// whenever session.script is not a live run, so the resolve falls through to your own setting.
 //
 // What this does NOT touch: the stuck monitor (a distance plateau is measured, not predicted, so it
 // still catches a real jam), the `target_reachable` block (asking the question explicitly deserves the
 // honest answer), and the radar's reach fade, which is a view toggle of its own.
 reach_gate_active :: proc(session: ^Session) -> bool {
-  return session.reach_gate_on && !session.script.ignore_collision && !hunt_steering_on(session)
+  return setting_on_session(session, .Reach_Gate) && !hunt_steering_on(session)
 }
 
 // Blacklist <focus> and clear m_pObjFocus so the next tick advances to a different mob. Shared by the
@@ -1295,9 +1295,9 @@ auto_start_chart :: proc(session: ^Session) -> bool {
   doc.rules = nil // handed to the run; behaviour_doc_free must not take it too
   route := strings.clone(doc.route, context.temp_allocator)
   fence := strings.clone(doc.fence, context.temp_allocator)
-  ignore_collision := doc.ignore_collision
+  settings := doc.settings // POD, so it survives the free below by value
   behaviour_doc_free(&doc)
-  rules_begin(session, "auto", rules, route, ignore_collision, fence)
+  rules_begin(session, "auto", rules, route, settings, fence)
   return true
 }
 
@@ -1418,7 +1418,7 @@ lookalive_step_point :: proc(session: ^Session, p, t: [3]f32, spread: f32 = -1) 
   frac := lookalive_rand_f32(0.4, 0.6)
   ax := p[0] + dx * frac
   az := p[2] + dz * frac
-  sp := spread >= 0 ? spread : session.layout.la_step_spread
+  sp := spread >= 0 ? spread : f32(setting_num_session(session, .Step_Spread))
   // Perpendicular unit vector in the ground plane is (-dz, dx)/length; offset a random signed amount.
   off := lookalive_rand_f32(-sp, sp)
   return {ax + (-dz / length) * off, p[1], az + (dx / length) * off}
@@ -1524,8 +1524,17 @@ cli_reachgate :: proc(session: ^Session, args: []string) {
   session.layout.reach_gate_on = session.reach_gate_on
   farm_toggle_save(session)
   fmt.printfln("reach-gate %s.", session.reach_gate_on ? "ON" : "OFF")
-  if session.reach_gate_on && session.script.active && session.script.ignore_collision {
-    fmt.println("  note: the running behaviour declares 'ignore_collision', so the gate stays off until it ends.")
+  // The behaviour's own word outranks this one while it runs, so say so rather than letting the line
+  // above look like it took effect.
+  if session.script.active && session.script.settings.reach_gate != .Inherit {
+    stated := session.script.settings.reach_gate == .On
+    if stated != session.reach_gate_on {
+      fmt.printfln(
+        "  note: the running behaviour states reach_gate %s, so the gate stays %s until it ends.",
+        stated ? "on" : "off",
+        stated ? "ON" : "OFF",
+      )
+    }
   }
 }
 

@@ -112,6 +112,13 @@ Behaviour_Context :: struct {
   session: ^Session,
   now:     i64,
   board:   ^Behaviour_Board,
+  // WHICH BLOCK IS RUNNING RIGHT NOW, for the settings resolver's declaration check (settings.odin).
+  // Set around the start/poll/exit and fired calls in script_rules.odin and cleared afterwards, so a
+  // read that happens outside a block body - the CLI, the settings page - sees `.None` and is simply
+  // not checked. `.None` is the zero value of both enums, so a context built anywhere else (and there
+  // are several) needs no updating and asserts nothing.
+  executing_action: Script_Action_Kind,
+  executing_event:  Script_Event_Kind,
 }
 
 bh_ctx :: #force_inline proc(user_data: rawptr) -> ^Behaviour_Context {

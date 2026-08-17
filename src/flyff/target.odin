@@ -1171,7 +1171,7 @@ tc_finish_select :: proc(
   // Density steering (auto only): precompute per-candidate pack sizes so the cluster/density stages can
   // read them. Skipped entirely when off or for manual picks, so tc pays no O(n^2) cost.
   dens: []int = nil
-  if require_fresh && session.layout.density_on {
+  if require_fresh && setting_on_session(session, .Density) {
     dens = compute_densities(cands, density_radius(engage))
   }
   recent := session.tc_recent[:]
@@ -1199,10 +1199,10 @@ tc_finish_select :: proc(
     engage        = engage,
     recent        = recent,
     blocked       = session.auto_blocked[:],
-    density_on    = session.layout.density_on,
+    density_on    = setting_on_session(session, .Density),
     density       = dens,
-    min_gain      = session.layout.density_min_gain,
-    max_detour    = session.layout.density_max_detour,
+    min_gain      = int(setting_num_session(session, .Density_Min_Gain)),
+    max_detour    = f32(setting_num_session(session, .Density_Max_Detour)),
     cluster_committed  = session.cluster_committed,
     cluster_origin_pos = session.cluster_origin_pos,
   }
@@ -1321,7 +1321,7 @@ tc_finish_precompute :: proc(
   now := time.now()._nsec
   melee, engage := pick_ranges(session)
   dens: []int = nil
-  if session.layout.density_on {
+  if setting_on_session(session, .Density) {
     dens = compute_densities(cands, density_radius(engage))
   }
   // Exclude the current focus from the pick via a local cooldown copy (never mutate session state here).
@@ -1345,10 +1345,10 @@ tc_finish_precompute :: proc(
     engage        = engage,
     recent        = local_recent[:],
     blocked       = session.auto_blocked[:],
-    density_on    = session.layout.density_on,
+    density_on    = setting_on_session(session, .Density),
     density       = dens,
-    min_gain      = session.layout.density_min_gain,
-    max_detour    = session.layout.density_max_detour,
+    min_gain      = int(setting_num_session(session, .Density_Min_Gain)),
+    max_detour    = f32(setting_num_session(session, .Density_Max_Detour)),
     cluster_committed  = session.cluster_committed, // READ only - commit-time cluster_advance mutates it
     cluster_origin_pos = session.cluster_origin_pos,
   }
@@ -1563,11 +1563,14 @@ CLUSTER_LEASH_MULT :: f32(3.0)
 // attack_range is unset. melee is a short "on top of us" radius, capped to engage. Shared by the live
 // picker (tc_select) and the debug predictor (tc_predict_order) so the two never drift.
 pick_ranges :: proc(session: ^Session) -> (melee: f32, engage: f32) {
-  engage = f32(session.layout.attack_range)
+  // Through the resolver, so a behaviour that states its own melee radius is honoured here rather than
+  // only wherever a block happened to pass an argument. attack_range is global by design and resolves
+  // to the same number either way. See settings.odin.
+  engage = f32(setting_num_session(session, .Attack_Range))
   if engage <= 0 {
     engage = BOW_RANGE
   }
-  melee = f32(session.layout.melee_range)
+  melee = f32(setting_num_session(session, .Melee_Range))
   if melee <= 0 {
     melee = MELEE_RANGE // cfg key absent/zeroed - fall back to the compiled-in seed
   }

@@ -30,10 +30,11 @@ Behaviour_Def :: struct {
   test:  bool, // runs with nothing attached (the verification set)
   build: proc(b: ^Rule_Builder),
   route: string, // the waypoint set `patrol` walks, for a behaviour that has one
-  // Turn the reach gate off run-wide, for a map where it is simply wrong. A seeded behaviour has to be
-  // able to say this for the same reason it has to be able to name a route: it is a property of the
-  // behaviour, and one that only exists once somebody ticks a box in the editor is not a default.
-  ignore_collision: bool,
+  // The behaviour's own tuning - most usefully `reach_gate = .Off`, which turns the reach gate off
+  // run-wide for a map where it is simply wrong. A seeded behaviour has to be able to say this for the
+  // same reason it has to be able to name a route: it is a property of the behaviour, and one that
+  // only exists once somebody ticks a box in the editor is not a default.
+  settings: Behaviour_Settings,
 }
 
 // Written to behaviours/ when the file is not there. Not a lookup table - nothing resolves a run
@@ -65,7 +66,7 @@ SEED_BEHAVIOURS := [?]Behaviour_Def {
     "fast_login and tower_b6 - and 'wndpress on'. Record them with 'wnd record'.",
     build = bh_tower_relog,
     route = "towernpc",
-    ignore_collision = true,
+    settings = {reach_gate = .Off},
   },
   {
     name = "verification",

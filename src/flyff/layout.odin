@@ -728,19 +728,22 @@ cli_status_full :: proc(session: ^Session) {
   fmt.println("FARM TOGGLES (persisted; each has a command of its own):")
   if L.density_on {
     fmt.printfln(
-      "  density      ON   mingain=%d detour=%v  <- auto may walk away from a good mob to reach a denser pack. 'density off' for the plain ladder.",
-      L.density_min_gain, L.density_max_detour,
+      "  density      ON   mingain=%d detour=%v  <- auto may walk away from a good mob to reach a denser pack. 'density off' for the plain ladder.%s",
+      L.density_min_gain, L.density_max_detour, status_override_note(session, .Density),
     )
   } else {
     fmt.printfln(
-      "  density      off  (mingain=%d detour=%v, inert)  <- the plain ladder: aggro, melee, in-range, nearest. 'density on' enables pack steering.",
-      L.density_min_gain, L.density_max_detour,
+      "  density      off  (mingain=%d detour=%v, inert)  <- the plain ladder: aggro, melee, in-range, nearest. 'density on' enables pack steering.%s",
+      L.density_min_gain, L.density_max_detour, status_override_note(session, .Density),
     )
   }
-  fmt.printfln("  preselect    %s  <- scan for the NEXT target during the fight, so the pick after a kill is instant. 'preselect on|off'.", session.preselect_on ? "ON " : "off")
-  fmt.printfln("  reach-gate   %s  <- skip mobs the collision oracle says are unreachable. 'reachgate on|off'.%s", session.reach_gate_on ? "ON " : "off", session.script.active && session.script.ignore_collision ? "  (the running behaviour declares ignore_collision, so it is off regardless)" : "")
-  fmt.printfln("  stuck watch  %s  <- give up on a mob you have stopped closing on. 'stuck on|off'.", session.auto_stuck_on ? "ON " : "off")
-  fmt.printfln("  attack rate  %dms  <- how fast `kill` re-presses its attack key; also the client's walk-in speed. 'set attack_rate_ms <n>' (default %d).", L.attack_rate_ms, FLYFF_ATTACK_RATE_MS)
+  fmt.printfln("  preselect    %s  <- scan for the NEXT target during the fight, so the pick after a kill is instant. 'preselect on|off'.%s", session.preselect_on ? "ON " : "off", status_override_note(session, .Preselect))
+  fmt.printfln("  reach-gate   %s  <- skip mobs the collision oracle says are unreachable. 'reachgate on|off'.%s", session.reach_gate_on ? "ON " : "off", status_override_note(session, .Reach_Gate))
+  fmt.printfln("  stuck watch  %s  <- give up on a mob you have stopped closing on. 'stuck on|off'.%s", session.auto_stuck_on ? "ON " : "off", status_override_note(session, .Stuck_Recovery))
+  fmt.printfln("  attack rate  %dms  <- how fast `kill` re-presses its attack key; also the client's walk-in speed. 'set attack_rate_ms <n>' (default %d).%s", L.attack_rate_ms, FLYFF_ATTACK_RATE_MS, status_override_note(session, .Attack_Rate_Ms))
+  if behaviour_settings_any(session.script.settings) && session.script.active {
+    fmt.printfln("  ^ '%s' is running and states some of its own - 'settings' for the full picture.", session.script.name)
+  }
   {
     // The priority ladder in one line per rung - the same order tc_pick_one runs, so `status full` and
     // the picker cannot tell different stories. The rungs are not switchable any more: the ladder IS the

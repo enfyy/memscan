@@ -172,12 +172,28 @@ lint_rules :: proc(doc: ^Behaviour_Doc, out: ^[dynamic]Chart_Problem) {
     // Not a fault - it is a deliberate declaration - but it changes what every targeting step in the
     // behaviour does, and nothing in the list itself shows it. A note is how this pane says "know this
     // about what you are reading".
-    if level == .Note && doc.ignore_collision {
+    if level == .Note && doc.settings.reach_gate == .Off {
       append(out, Chart_Problem{
         level = .Note,
         text  = "this behaviour ignores collision - monsters are picked and approached without checking the path is clear",
-        hint  = "written for a map whose floor props do not really block; untick it in the options tab for anywhere else",
+        hint  = "written for a map whose floor props do not really block; untick it in the behaviour's settings for anywhere else",
       })
+    }
+    // Same reasoning, generalised: anything else it states about how it farms overrules your own
+    // configuration for as long as it runs, and the rule list does not show that either.
+    if level == .Note {
+      for &def in SETTINGS {
+        if def.tier != .Behaviour || def.id == .Reach_Gate {
+          continue
+        }
+        if stated := behaviour_setting_text(doc.settings, def.id); stated != "" {
+          append(out, Chart_Problem{
+            level = .Note,
+            text  = fmt.tprintf("this behaviour states %s = %s, which wins over your own setting while it runs", def.name, stated),
+            hint  = "'settings' shows every option, what it resolves to, and which blocks it affects",
+          })
+        }
+      }
     }
     if level == .Warning {
       lint_route_references(doc, out)

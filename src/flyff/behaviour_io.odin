@@ -69,20 +69,22 @@ Behaviour_Doc :: struct {
   // One line of description. Every behaviour may have one - the browser had nowhere to read a blurb
   // from for a saved file, so every tile but the built-in ones was a bare name.
   desc:  string, // owned
-  // Run this behaviour with the proactive collision gate OFF: pick, approach and hold a monster
-  // without ever asking whether the straight line to it is clear. DECLARED, not derived - there is
-  // nothing in a rule list that implies it.
+  // THIS BEHAVIOUR'S OWN TUNING - the middle tier between a step's arguments and flyff.cfg. Anything
+  // left at its zero value inherits, so a behaviour states only what it deliberately differs on and a
+  // file written before this existed keeps behaving exactly as it did. See settings.odin.
   //
-  // It exists because the gate can be WRONG. compute_reach treats every collider box as a wall, and
-  // some maps - dungeons especially - are carpeted with props that a character walks straight over.
-  // There the gate excludes most of the room and the ladder starves. The narrow fix is `collignore`
-  // (drop one collider KIND, radar key I), and it is the better tool when one prop is the culprit;
-  // this is the blunt one for a map where the whole floor is the problem.
+  // Properties of the BEHAVIOUR rather than settings on the session, so they travel in the .bhv and
+  // are scoped to the run - a dungeon behaviour carries its tuning, the field one next to it does not,
+  // and neither has to remember to put a global back.
   //
-  // A property of the BEHAVIOUR rather than a setting on the session, so it travels in the .bhv and is
-  // scoped to the run - a dungeon behaviour carries it, the field one next to it does not, and neither
-  // has to remember to put a global back. See reach_gate_active.
-  ignore_collision: bool,
+  // The oldest of them is the reach gate, which used to be a bare `ignore_collision: bool` here. It
+  // exists because the gate can be WRONG: compute_reach treats every collider box as a wall, and some
+  // maps - dungeons especially - are carpeted with props a character walks straight over, where the
+  // gate excludes most of the room and the ladder starves. (The narrow fix is `collignore` - drop one
+  // collider KIND, radar key I - and it is the better tool when one prop is the culprit; this is the
+  // blunt one for a map where the whole floor is the problem.) It is `settings.reach_gate == .Off`
+  // now, and the FILE still spells that case `ignore_collision` so nothing saved has to be rewritten.
+  settings: Behaviour_Settings,
 }
 
 // A string field of a step, copied so the copy owns it. Empty stays empty rather than becoming a
@@ -194,7 +196,13 @@ bhv_op_from_name :: proc(s: string) -> (op: Script_Op, ok: bool) {
 bhv_serialize :: proc(doc: ^Behaviour_Doc, b: ^strings.Builder) {
   fmt.sbprintln(b, "# memscan behaviour")
   // A bare flag line, high in the file, so what the behaviour IS reads before what it does.
-  if doc.ignore_collision {
+  //
+  // STILL SPELLED `ignore_collision`, and deliberately: the reach gate became a tri-state
+  // (settings.reach_gate) when the two halves of that one switch were reconciled, but `.Off` is
+  // bit-for-bit what this line has always meant. Writing the legacy word for the legacy case leaves
+  // every saved behaviour byte-identical on its next save; only the genuinely NEW case - a behaviour
+  // that insists the gate stays ON - needs the general form below.
+  if doc.settings.reach_gate == .Off {
     fmt.sbprintln(b, "ignore_collision")
   }
   // Rest-of-line - a description is a sentence, and quoting one would be the only place in this format
@@ -211,6 +219,20 @@ bhv_serialize :: proc(doc: ^Behaviour_Doc, b: ^strings.Builder) {
   }
   if doc.fence != "" {
     fmt.sbprintfln(b, "fence %s", doc.fence)
+  }
+  // THE BEHAVIOUR'S OWN TUNING, one `set` line per knob it actually differs on. Written in catalog
+  // order rather than struct order so two behaviours that state the same things produce the same file,
+  // and skipped entirely when nothing is stated - a behaviour with no opinions writes no lines, which
+  // is what keeps every file that predates this feature byte-identical through a save.
+  //
+  // reach_gate .Off is NOT written here; it went out above as `ignore_collision`.
+  for &s in SETTINGS {
+    if s.tier != .Behaviour || (s.id == .Reach_Gate && doc.settings.reach_gate == .Off) {
+      continue
+    }
+    if stated := behaviour_setting_text(doc.settings, s.id); stated != "" {
+      fmt.sbprintfln(b, "set %s %s", s.name, stated)
+    }
   }
   for rule in doc.rules {
     bhv_write_rule(b, rule)
@@ -485,8 +507,31 @@ bhv_deserialize :: proc(name: string, content: string, quiet := false) -> (doc: 
       continue
     }
     switch toks[0] {
+    // The legacy spelling of `set reach_gate off`, and the only one bhv_serialize writes for that
+    // case. Every behaviour saved before the reach gate became a tri-state carries this word.
     case "ignore_collision":
-      doc.ignore_collision = true
+      doc.settings.reach_gate = .Off
+
+    // THE BEHAVIOUR'S OWN TUNING: `set <name> <value>`. Shares behaviour_setting_set with the CLI, so
+    // a file and a typed command cannot disagree about what "off" means or which knobs are even
+    // statable per behaviour. A bad line is reported and skipped, like every other line here - the
+    // behaviour still loads, it just does not get that override, which beats refusing the file over a
+    // number.
+    case "set":
+      if len(toks) < 2 {
+        report(&problems, lineno, "set: expected 'set <setting> <value>' - 'settings' lists them", quiet)
+        continue
+      }
+      def := setting_by_name(toks[1])
+      if def == nil {
+        report(&problems, lineno, fmt.tprintf("set: unknown setting '%s' - 'settings' lists them", toks[1]), quiet)
+        continue
+      }
+      value := len(toks) >= 3 ? toks[2] : ""
+      if set_ok, why := behaviour_setting_set(&doc.settings, def.id, value); !set_ok {
+        report(&problems, lineno, fmt.tprintf("set: %s", why), quiet)
+        continue
+      }
 
     // The shape declaration. A file with no `version` line is a GRAPH, written before rule lists
     // existed, and this build cannot run one - so it is refused by name rather than silently read as
@@ -812,7 +857,7 @@ bhv_from_builtin :: proc(def: ^Behaviour_Def) -> (doc: Behaviour_Doc, ok: bool) 
   // a saved behaviour the same way instead of special-casing which of the two carries a sentence.
   doc.desc = clone_if(def.blurb)
   doc.route = clone_if(def.route)
-  doc.ignore_collision = def.ignore_collision
+  doc.settings = def.settings
   doc.rules = rules_builder_end(b)
   return doc, true
 }

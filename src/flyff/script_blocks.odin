@@ -446,6 +446,16 @@ Action_Def :: struct {
   // way an authored chart stops somewhere its author did not expect. Keep it honest when adding a
   // block: a false `false` turns the warning off for the one node that needed it.
   can_fail: bool,
+  // WHICH SETTINGS THIS BLOCK CONSULTS. Declared here for the same reason `can_fail` is - the consumer
+  // (the settings page, and `settings <name>`) cannot ask a proc which globals it read.
+  //
+  // Unlike can_fail this one is CHECKED rather than trusted: setting_num/setting_on assert that the
+  // executing block declared the id they were handed, so a block that starts reading a knob and forgets
+  // to say so fails loudly under `script selftest` instead of quietly making the page wrong. See the
+  // header of settings.odin. Include a setting the block reads INDIRECTLY through the picker ladder -
+  // `kill` does not read density_min_gain itself, but choosing its target is what spends it, and "which
+  // actions does this option affect" has to answer with blocks a person recognises.
+  reads: bit_set[Setting_Id],
   // Is there code behind this block AT ALL? Static, unlike `avail` - which answers the dynamic "can it
   // run right now" (attached? findmove pinned? game window up?). The two used to be one field and that
   // conflation is why the editor refused to PLACE a block while detached: readiness is a property of
@@ -469,6 +479,7 @@ Event_Def :: struct {
   cat:    Block_Cat,
   params: []Param_Spec,
   blurb:  string,
+  reads:  bit_set[Setting_Id], // see Action_Def.reads - same field, same check
   not_built:     bool,   // see Action_Def.not_built - same split, same reason
   not_built_why: string,
   avail:  proc(session: ^Session) -> (ok: bool, why: string),
@@ -1112,22 +1123,40 @@ ACTIONS := [?]Action_Def {
   {
     kind = .Kill, name = "kill", title = "Kill it", cat = .Combat, params = PARAMS_KILL[:], can_fail = true,
     blurb = "find a monster, walk to it and fight it until it is dead - the whole chain. Fails when there is nothing to kill or it cannot be reached",
+    // The whole kill chain, so it reads nearly the whole catalog: it scans (density), runs the full
+    // ladder (the two density gates, both ranges, the reach gate), walks in (reach gate, wander),
+    // holds (preselect, stuck) and presses (cadence).
+    reads = {
+      .Attack_Range, .Melee_Range, .Attack_Rate_Ms, .Density, .Density_Min_Gain, .Density_Max_Detour,
+      .Reach_Gate, .Stuck_Recovery, .Preselect, .Step_Spread,
+    },
     avail = avail_moveto, start = act_kill_start, poll = act_kill_poll, exit = act_kill_exit,
   },
   {
     kind = .Aoe, name = "aoe", title = "Area attack", cat = .Combat, params = PARAMS_AOE[:], can_fail = true,
     blurb = "press one key for as long as anything is close enough to be caught by it - standing still, and optionally keeping one monster selected",
+    // It stands still, so no walking or gating - it keeps the candidate list fresh, measures its own
+    // radius off your reach, and presses on the cadence.
+    reads = {.Attack_Range, .Attack_Rate_Ms, .Density},
     avail = avail_press_key, start = act_aoe_start, poll = act_aoe_poll, exit = act_aoe_exit,
   },
   {
     kind = .Aoe_Roam, name = "aoe_roam", title = "Roam and place zones", cat = .Combat, params = PARAMS_AOE_ROAM[:], can_fail = true,
     blurb = "walk to a monster the last ground zone did not cover, drop one zone there and move on - for an AoE that leaves a patch burning behind you",
+    reads = {
+      .Attack_Range, .Melee_Range, .Density, .Density_Min_Gain, .Density_Max_Detour, .Reach_Gate,
+      .Step_Spread,
+    },
     avail = avail_moveto, start = act_aoe_roam_start, poll = act_aoe_roam_poll, exit = act_aoe_roam_exit,
   },
   {
     kind = .Pull, name = "pull", title = "Pull a group", cat = .Combat, params = PARAMS_PULL[:], can_fail = true,
     blurb = "select the monster with the most NOT-yet-angry neighbours around it and cast one splash at it, to drag that whole group onto you. " +
     "Fails when there is nothing left to pull, which is how a rule list knows the collecting is done",
+    reads = {
+      .Attack_Range, .Melee_Range, .Density, .Density_Min_Gain, .Density_Max_Detour, .Reach_Gate,
+      .Step_Spread,
+    },
     avail = avail_moveto, start = act_pull_start, poll = act_pull_poll, exit = act_pull_exit,
   },
   {
@@ -1275,12 +1304,12 @@ EVENTS := [?]Event_Def {
   {
     kind = .Mob_In_Range, name = "mob_in_range", title = "Monster in range", cat = .Sense, params = PARAMS_MOB_RANGE[:],
     blurb = "a matching monster is within <radius> (0 = your attack_range)",
-    avail = avail_movers, fired = ev_mob_in_range,
+    reads = {.Attack_Range}, avail = avail_movers, fired = ev_mob_in_range,
   },
   {
     kind = .No_Mob_In_Range, name = "no_mob_in_range", title = "Spot is clear", cat = .Sense, params = PARAMS_CLEAR_RADIUS[:],
     blurb = "NO monster is within <radius> - the spot is cleared out",
-    avail = avail_movers, fired = ev_no_mob_in_range,
+    reads = {.Attack_Range}, avail = avail_movers, fired = ev_no_mob_in_range,
   },
   {
     kind = .Aggro, name = "aggro", title = "Something wants me", cat = .Sense, params = PARAMS_AGGRO_RADIUS[:],
@@ -1389,7 +1418,7 @@ EVENTS := [?]Event_Def {
   {
     kind = .Target_Within, name = "target_within", title = "Target in range", cat = .Target, params = PARAMS_TARGET_RANGE[:],
     blurb = "the selected monster is within <range> of you (0 = your attack_range)",
-    avail = avail_attached, fired = ev_target_within,
+    reads = {.Attack_Range}, avail = avail_attached, fired = ev_target_within,
   },
   {
     kind = .Chance, name = "chance", title = "Coin flip", cat = .Timing, params = PARAMS_CHANCE[:],
@@ -1852,14 +1881,11 @@ script_pick_ctx :: proc(ctx: ^Behaviour_Context, opts: Rung_Opts) -> (pick_conte
   if opts.engage > 0 {
     engage = f32(opts.engage)
   }
-  min_gain := s.layout.density_min_gain
-  if opts.min_gain > 0 {
-    min_gain = int(opts.min_gain)
-  }
-  max_detour := s.layout.density_max_detour
-  if opts.max_detour > 0 {
-    max_detour = f32(opts.max_detour)
-  }
+  // step argument -> the behaviour -> your configuration, all three in one call. `opts.*` is the step's
+  // own number and 0 there has always meant "as configured", which is the narrowest tier of exactly the
+  // same ladder - see settings.odin.
+  min_gain := int(setting_num(ctx, .Density_Min_Gain, opts.min_gain))
+  max_detour := f32(setting_num(ctx, .Density_Max_Detour, opts.max_detour))
   pick_context = Pick_Ctx {
     // Rank from where the batch was MEASURED (the kill spot for a prefetched batch, the player for a
     // reactive one) but gate in-range on where the player actually stands. Same split as auto.
@@ -1880,7 +1906,7 @@ script_pick_ctx :: proc(ctx: ^Behaviour_Context, opts: Rung_Opts) -> (pick_conte
     engage             = engage,
     recent             = s.tc_recent[:],
     blocked            = s.auto_blocked[:],
-    density_on         = s.layout.density_on,
+    density_on         = setting_on(ctx, .Density),
     density            = run.cand_dens,
     min_gain           = min_gain,
     max_detour         = max_detour,
@@ -1984,7 +2010,7 @@ script_consume_batch :: proc(ctx: ^Behaviour_Context) -> bool {
   // from steering by pack size without anyone asking it to.
   delete(run.cand_dens)
   run.cand_dens = nil
-  if s.layout.density_on && len(run.cands) > 0 {
+  if setting_on(ctx, .Density) && len(run.cands) > 0 {
     _, engage := pick_ranges(s)
     // context.allocator, NOT the default temp: this batch is read on later ticks, and behaviour_tick
     // free_all's the scratch arena temp points at every tick.
@@ -2262,7 +2288,7 @@ hold_poll :: proc(ctx: ^Behaviour_Context, step: ^Script_Step, grace: f64) -> St
   // where we will be standing when it dies), so the scan_mobs after the kill completes immediately.
   // This is all `preselect on|off` means now - there is no cache to invalidate, just a scan started
   // early or not.
-  if s.preselect_on && !sc.flag && !s.scan_job.active && !s.scan_job.res_ready {
+  if setting_on(ctx, .Preselect) && !sc.flag && !s.scan_job.active && !s.scan_job.res_ready {
     if world, player, _, aok := tc_resolve_anchors(s); aok {
       if tpos, tok := engine.read_vec3(s.proc_info.handle, focus + uintptr(s.layout.pos_off)); tok {
         sc.flag = true
@@ -2287,7 +2313,7 @@ hold_poll :: proc(ctx: ^Behaviour_Context, step: ^Script_Step, grace: f64) -> St
   case d < sc.best - PROGRESS_EPS:
     sc.best = d
     sc.progress_at = ctx.now
-  case s.auto_stuck_on && ctx.now - sc.progress_at >= STUCK_NS:
+  case setting_on(ctx, .Stuck_Recovery) && ctx.now - sc.progress_at >= STUCK_NS:
     return .Failed // jammed on geometry while still far from it ('stuck off' holds on instead)
   }
 
@@ -2345,8 +2371,8 @@ script_world_ptr :: proc(session: ^Session) -> uintptr {
 // Floored at KEY_HOLD_NS: the press has to stay down long enough for the client to sample it once, so a
 // cadence shorter than the dwell would mean releasing and re-pressing inside a single frame - which is
 // the bug verb_press_tick was written to fix in the first place.
-kill_repress_ns :: proc(session: ^Session) -> i64 {
-  ms := session.layout.attack_rate_ms
+kill_repress_ns :: proc(ctx: ^Behaviour_Context) -> i64 {
+  ms := int(setting_num(ctx, .Attack_Rate_Ms))
   if ms <= 0 {
     ms = FLYFF_ATTACK_RATE_MS
   }
@@ -2412,7 +2438,7 @@ verb_press_tick :: proc(ctx: ^Behaviour_Context, step: ^Script_Step, raw: string
   }
   // Still down, or not due yet. The cadence is measured press-to-press, so the dwell comes out of the
   // interval rather than being added to it.
-  if step.scratch.vk != 0 || ctx.now - step.scratch.deadline < kill_repress_ns(s) {
+  if step.scratch.vk != 0 || ctx.now - step.scratch.deadline < kill_repress_ns(ctx) {
     return
   }
   // A blank key means something else is doing the damage - an armed interrupt, or the player. That is

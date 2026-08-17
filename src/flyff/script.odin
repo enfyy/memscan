@@ -108,11 +108,18 @@ Script_Run :: struct {
   // allowed to pick a mob it cannot currently walk to. Derived from the RULES, because "is this hunt"
   // stopped being a mode you toggle and became a property of what you ran.
   sidestep_chart: bool,
-  // The chart declared `ignore_collision` (Behaviour_Doc.ignore_collision) - the proactive reach gate
-  // is off for this whole run. Copied onto the run beside sidestep_chart, and for the same reason: it
-  // is fixed for the duration, and the pick loop should not be re-reading the document. Zero when no
-  // chart is running, which is what makes reach_gate_active inert outside one.
-  ignore_collision: bool,
+  // THE BEHAVIOUR'S OWN TUNING - the middle tier between a step's arguments and flyff.cfg. Copied off
+  // the document at rules_begin beside sidestep_chart, and for the same reason: it is fixed for the
+  // duration and the pick loop should not be re-reading the document.
+  //
+  // It is read THROUGH settings.odin and never written into session/layout, so there is nothing to put
+  // back when the run ends however it ends - see that file's header for why this deliberately does not
+  // copy the fence's save-and-restore. All-zero when no behaviour is running, which is what makes every
+  // resolve fall through to the global tier outside one.
+  //
+  // `ignore_collision` used to be a bool here. It is `settings.reach_gate == .Off` now: the two were
+  // always the same switch from opposite ends, and one control cannot contradict itself.
+  settings: Behaviour_Settings,
   kills_by_name:  map[string]int, // per-species kill tally for `kills_of` (keys owned)
 
   // --- the targeting ladder's working set ---

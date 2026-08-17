@@ -1141,9 +1141,23 @@ editor_context_strip :: proc(ed: ^Gui_Editor, f: ^Gui_Frame, problems: []Chart_P
     ed.settings_open = true
   }
 
-  if ed.doc.ignore_collision {
+  if ed.doc.settings.reach_gate == .Off {
     imgui.SameLine(0, px(6))
     if gui_chip("edccoll", "collision off", COL_WARN, true, "This behaviour picks and approaches monsters without checking the path is clear. Click to change it.") {
+      ed.settings_open = true
+    }
+  }
+  // Anything else it states about how it farms, as one count rather than a chip each - the header is a
+  // one-line identity strip, and a behaviour that tunes five knobs would otherwise push the rest off it.
+  if tuned := behaviour_settings_tuned_count(ed.doc.settings); tuned > 0 {
+    imgui.SameLine(0, px(6))
+    if gui_chip(
+      "edctune",
+      fmt.ctprintf("%d tuned", tuned),
+      COL_ACCENT,
+      true,
+      "This behaviour states some of its own farming settings, which win over yours while it runs. Click to see them.",
+    ) {
       ed.settings_open = true
     }
   }
@@ -2027,10 +2041,12 @@ editor_settings_popup :: proc(ed: ^Gui_Editor) {
 
   imgui.Dummy({0, px(8)})
   imgui.SeparatorText("Collision")
-  ignore := ed.doc.ignore_collision
+  ignore := ed.doc.settings.reach_gate == .Off
   if imgui.Checkbox("ignore collision##edcoll", &ignore) {
     ed_snapshot(ed)
-    ed.doc.ignore_collision = ignore
+    // Unticking means .Inherit, not .On: "check the path" is asking for the normal behaviour, which is
+    // whatever `reachgate` says, rather than an insistence that overrules it.
+    ed.doc.settings.reach_gate = ignore ? .Off : .Inherit
     ed.dirty = true
   }
   if imgui.IsItemHovered() {
