@@ -59,6 +59,14 @@ module_dispatch :: proc(es: ^engine.Session, cmd: string, args: []string) -> (ha
   // arguments on `kill`: they describe the map and the moment, not the behaviour.
   case "density":
     cli_density(s, args)
+  case "mobtint":
+    cli_mobtint(s, args)
+  case "leash":
+    cli_leash(s, args)
+  case "hold":
+    cli_hold(s, args)
+  case "gather":
+    cli_gather(s, args)
   case "preselect":
     cli_preselect(s, args)
   case "reachgate":
@@ -226,6 +234,12 @@ module_tick :: proc(es: ^engine.Session) {
   // and the gold lands in the same instant the mob dies (__AUTO_GOLD_PICKUP), so a sweep that ran after
   // it would classify the very gain it is meant to explain as a wallet event.
   death_watch_tick(s, time.now()._nsec) // untargeted (AOE) kills - the only path that sees them
+  // Leash anchors (leash.odin). Inert unless something can display them - see leash_wanted - so a
+  // headless farm pays nothing. Order-independent of the watches around it: nothing else reads it.
+  leash_tick(s, time.now()._nsec)
+  // The wide, slow spawn-ground sweep behind `gather`. Separate cadence from the tracker on purpose (see
+  // HOLD_STORE_NS) and only runs while the hold overlay is on, which is what pays for its radius.
+  spawn_store_tick(s, time.now()._nsec)
   penya_tick(s) // accrue penya total + record gains for the radar (works with the radar closed)
   range_ring_tick(s) // attack-range circle overlay (ring / draw_range) - non-blocking
 }
@@ -294,6 +308,7 @@ on_attach :: proc(es: ^engine.Session) {
   s.manual_kill_recorded = false
   clear(&s.kill_recorded)
   death_watch_reset(s) // object pointers belong to the process they were read from
+  leash_reset(s) // same: its roster is keyed by CObj*, which means nothing in a new process
 
   // The flyff module has ALWAYS-ON per-tick work now (the death watch, and penya_tick, whose comment has
   // claimed since Phase 6 that the total accrues "whether or not the radar is open"). Both ride
@@ -425,7 +440,28 @@ farming (day to day)
                              below. it is the one rung that will cross the field, so it is opt-in
   density mingain <n>        gate 1: extra pack members a farther pack needs to steal the pick (default 3)
   density detour <n>         gate 2: max extra walk distance (world units) for that detour (default 20)
-  density hue [on|off]       radar display only: tint monster dots by local pack size (lone red -> dense green)
+  density hue [on|off]       alias for 'mobtint density' (kept so old notes/scripts still work)
+  mobtint off|density|leash  radar display only: what the monster dots are coloured BY. re-issuing the mode
+                             that is on turns it off. key T on the map toggles the leash tint.
+                               density  local pack size, lone red -> dense green
+                               leash    how close each mob is to giving up the chase and running home,
+                                        green = fresh pull, red = about to turn around
+  leash                      the leash readout: how many mobs are on you, how many world units you can still
+                             drag the train, and per mob whether its home is exact, estimated or unknown.
+                             thresholds are 150 from spawn (210 flying) and 120 from where it was last hit;
+                             both are SERVER-side, so what you see here is reconstructed - see 'leash.odin'
+  hold                       the PULL GEOMETRY readout: how much room you have from where you stand, the best
+                             spot to stand and how much room is there, which mob is costing you that room, who
+                             cannot be kept at all, and what adding one more idle mob nearby would cost.
+                             holding N mobs means standing in the intersection of their circles, so there is
+                             one best spot and it MOVES every time you add one. two mobs tagged more than 240
+                             apart can never be held together, whatever you do next
+  hold [on|off|toggle]       the same as a radar overlay (key G), and what arms the spawn-ground learning
+                             'gather' needs. off by default: it runs a second, wider sweep
+  gather [clear]             where on this map to stand to reach the most mobs, ranked over the spawn ground
+                             learned while 'hold on' has been set. 'live' is mobs alive now whose home is in
+                             reach - the number to act on; 'ground' is remembered 30-unit spawn cells, which
+                             rates the SPOT and is not a mob count (respawn points move every death)
   preselect [on|off]         enumerate the next batch of candidates DURING the fight, so the pick after a
                              kill is instant instead of waiting on a full scan (on by default; ~free)
   reachgate [on|off]         proactively skip mobs behind walls/trees/buildings when picking (on by default).

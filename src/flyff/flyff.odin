@@ -127,9 +127,26 @@ FLYFF_DENSITY_WEIGHT :: 0
 FLYFF_DENSITY_ON :: false
 FLYFF_DENSITY_MIN_GAIN :: 3
 FLYFF_DENSITY_MAX_DETOUR :: f32(20)
-// Radar display only (no picker effect): tint each monster dot by its local pack size (# mobs within
-// density_radius) instead of flat red - lone = red, denser = hue-shifted toward green. Persisted.
-FLYFF_DENSITY_HUE_ON :: false
+// Radar display only (no picker effect): what the monster dots are coloured BY. One enum rather than a
+// bool per mode because the modes all paint the SAME pixel - two of them on at once is not a state the
+// map can render, and two independent bools would let you ask for it. Persisted as `mob_tint`.
+//
+//   .None     flat red (plus the fence/reach/filter dimming, which is orthogonal and always applies)
+//   .Density  local pack size: lone = red, denser = green. The metric compute_densities feeds the picker.
+//   .Leash    how close each monster is to giving up the chase and running home (leash.odin):
+//             fresh = green, about to turn around = red.
+Radar_Mob_Tint :: enum {
+  None,
+  Density,
+  Leash,
+}
+FLYFF_MOB_TINT :: Radar_Mob_Tint.None
+
+// The hold overlay (leash.odin's hold section): the region you can stand in while keeping the whole
+// train, the best spot inside it, which monster is costing you room, and - from spawn ground learned as
+// you walk - which standing spots on the map reach the most monsters. Off by default because it runs a
+// second wide sweep to learn that ground. Persisted as `hold_on`; radar shortcut G.
+FLYFF_HOLD_ON :: false
 
 // Persisted runtime toggles (NOT memory offsets). bgkeys mirrors its Session bool so it survives a
 // restart: session.X stays authoritative at runtime, layout.X exists only for the flyff.cfg round-trip
@@ -441,7 +458,8 @@ Flyff_Layout :: struct {
   density_on:        bool, // MASTER enable for the cluster/density rungs; off = the plain cascade
   density_min_gain:  int,
   density_max_detour: f32,
-  density_hue_on:    bool, // radar display: colour monster dots by local pack size (no picker effect)
+  mob_tint:          Radar_Mob_Tint, // radar display: what the monster dots are coloured BY (no picker effect)
+  hold_on:           bool, // the hold-region / gather overlay (leash.odin); also arms the spawn store
   // cfg mirrors of the Session farm toggles (see the FLYFF_* block above for what each one does).
   preselect_on:      bool,
   reach_gate_on:     bool,
@@ -504,6 +522,11 @@ Flyff_Layout :: struct {
   destpos_off:       i64,
   iddest_off:        i64,
   forward_off:       i64,
+  // CMover.m_dwTypeFlag - only OBJTYPE_FLYING is read off it, to tell the leash tracker whether a
+  // monster's spawn tether is 150 or 210. DERIVED from iddest_off (see leash_typeflag_off) rather
+  // than found, because it is a fixed 7 fields ahead of m_idDest with nothing #ifdef'd in between;
+  // this slot exists so `set typeflag_off` can override the derivation if a build ever moves it.
+  typeflag_off:      i64,
   dplay_destpos_off: i64,
   sendsnapshot_rva:  uintptr,
   sendplayermoved_rva: uintptr,
@@ -591,7 +614,8 @@ flyff_layout_default :: proc() -> Flyff_Layout {
     attack_rate_ms    = FLYFF_ATTACK_RATE_MS,
     density_min_gain  = FLYFF_DENSITY_MIN_GAIN,
     density_max_detour = FLYFF_DENSITY_MAX_DETOUR,
-    density_hue_on    = FLYFF_DENSITY_HUE_ON,
+    mob_tint          = FLYFF_MOB_TINT,
+    hold_on           = FLYFF_HOLD_ON,
     la_step_spread    = FLYFF_LA_STEP_SPREAD,
     bgkeys_on         = true,
     melee_range       = FLYFF_MELEE_RANGE,

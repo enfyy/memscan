@@ -69,6 +69,19 @@ UNCLASS_COL :: rl.Color{231, 76, 60, 255} // any mover, when the AI gate isn't c
 FILTER_DIM_COL :: rl.Color{72, 80, 92, 130} // monster that DOESN'T match the active name filter (dimmed, not a target)
 GIANT_COL :: rl.Color{255, 190, 60, 255} // "Giant *" monster overlay (gold); shown map-wide, even beyond vision range
 AGGRO_COL :: rl.Color{255, 120, 90, 255} // ring on a mob whose m_idDest is US - it's coming for you (ladder rung 1)
+// Ring + home line on a mob that just gave up the chase (mob_tint .Leash). Violet so it reads as its own
+// event against the red->green leash ramp it is drawn over, rather than as one more step along it.
+LEASH_RETURN_COL :: rl.Color{186, 120, 255, 235}
+// The hold overlay (leash.odin's hold section): the region you can stand in while keeping the whole
+// train, its best spot, the one circle that is squeezing you, and the ranked gather sites. Teal, because
+// every neighbouring layer is taken - the fence is green/red, the route is violet, the leash ramp runs
+// red to green, and the range ring is soft green.
+HOLD_COL :: rl.Color{64, 224, 208, 255}
+HOLD_FILL_A :: u8(26) // the region's wash. one convex blob, one draw, so no alpha stacking to fight
+HOLD_LIMIT_COL :: rl.Color{255, 196, 84, 255} // the binding circle + a ring on the monster it belongs to
+HOLD_BREAK_COL :: rl.Color{226, 86, 86, 235} // the region's label when the pile can no longer be held whole
+HOLD_SITE_COL :: rl.Color{120, 200, 255, 255} // a ranked gather site
+HOLD_DRAW_NS :: i64(200_000_000) // region rebuild cadence: the circles are world-anchored, so this is plenty
 
 // Map-wide giant scan (radar_scan_giants): giants can spawn far outside the vision-range mover window, so a
 // throttled full-tile pass finds every "Giant *" monster on the map and the overlay draws/rim-clamps them.
@@ -459,6 +472,331 @@ radar_density_color :: proc(pack, maxpack: int) -> rl.Color {
   denom := max(f32(maxpack - 1), f32(DENSITY_HUE_SAT_FLOOR - 1)) // never < the floor, so green means dense
   t := clamp(f32(pack - 1) / denom, 0, 1) // 0 = lone/sparsest, 1 = densest in view
   return rl.ColorFromHSV(t * 120, 0.9, 0.95) // hue 0 (red) -> 120 (green)
+}
+
+// Radar leash-hue (display only, mob_tint .Leash): map how far through its leash a monster is to a dot
+// colour. Green = freshly engaged and will follow you a long way, red = one more step and it turns
+// around and runs home (see leash.odin for the two server checks this measures). The scale is FIXED,
+// unlike the density hue's adaptive one, because the thresholds themselves are fixed server constants -
+// normalising against the worst mob in view would make "red" mean a different distance every frame.
+radar_leash_color :: proc(ratio: f32) -> rl.Color {
+  return rl.ColorFromHSV((1 - clamp(ratio, 0, 1)) * 120, 0.9, 0.95) // hue 120 (green) -> 0 (red)
+}
+
+// The monster-dot tint mode as it is spelled in flyff.cfg and on the command line.
+mob_tint_name :: proc(t: Radar_Mob_Tint) -> string {
+  switch t {
+  case .Density:
+    return "density"
+  case .Leash:
+    return "leash"
+  case .None:
+    return "off"
+  }
+  return "off"
+}
+
+mob_tint_parse :: proc(s: string) -> (Radar_Mob_Tint, bool) {
+  switch strings.to_lower(s, context.temp_allocator) {
+  case "off", "none", "0":
+    return .None, true
+  case "density", "pack":
+    return .Density, true
+  case "leash":
+    return .Leash, true
+  }
+  return .None, false
+}
+
+// `mobtint [off|density|leash]`. Re-issuing the mode that is already on turns it OFF, which is what
+// makes the two Overlays rows behave like the checkboxes they look like and lets one key cycle it.
+cli_mobtint :: proc(session: ^Session, args: []string) {
+  if len(args) == 0 {
+    fmt.printfln("mob tint: %s. usage: mobtint off|density|leash", mob_tint_name(session.layout.mob_tint))
+    return
+  }
+  want, ok := mob_tint_parse(args[0])
+  if !ok {
+    fmt.eprintln("usage: mobtint off|density|leash")
+    return
+  }
+  if want == session.layout.mob_tint {
+    want = .None
+  }
+  session.layout.mob_tint = want
+  farm_toggle_save(session)
+  switch want {
+  case .None:
+    fmt.println("mob tint OFF - monster dots are flat red.")
+  case .Density:
+    fmt.println("mob tint = density - monster dots tinted by local pack size (lone red -> dense green).")
+  case .Leash:
+    fmt.println("mob tint = leash - green = fresh pull, red = about to give up and run home.")
+    if !leash_offsets_ready(session) {
+      fmt.eprintln("  ! inert: needs iddest_off/objid_off/destpos_off/hp_off/pos_off. fix: 'setup <name>'")
+    }
+  }
+}
+
+// `leash` - the tracker's readout: the train summary the HUD gauge shows, plus the per-monster slack
+// and where each one's anchors came from, which is the only way to tell a confident colour from a
+// guessed one. See leash.odin for why the anchors are estimates at all.
+cli_leash :: proc(session: ^Session, args: []string) {
+  if !session.attached {
+    fmt.eprintln("leash: not attached.")
+    return
+  }
+  if !leash_offsets_ready(session) {
+    fmt.eprintln("leash: needs iddest_off/objid_off/destpos_off/hp_off/pos_off - run 'setup <name>'.")
+    return
+  }
+  if !leash_wanted(session) {
+    fmt.println("leash: tracker is idle (it samples while 'mobtint leash' is on or the radar is open).")
+  }
+  on_me, budget, fraction, have := leash_census(session)
+  if have {
+    fmt.printfln("  %d monster(s) on you; %.0f units of slack left (%.0f%% through the tightest leash).", on_me, budget, fraction * 100)
+  } else {
+    fmt.printfln("  %d monster(s) on you; no anchors yet, so no budget.", on_me)
+  }
+  fmt.printfln("  thresholds: %.0f from spawn (%.0f flying), %.0f from where it was last hit.", LEASH_HOME_GROUND, LEASH_HOME_FLYING, LEASH_RETURN_TO_BEGIN)
+  if len(session.leash) == 0 {
+    fmt.println("  tracking nothing.")
+    return
+  }
+  world, player, ppos, ok := tc_resolve_anchors(session)
+  if !ok {
+    return
+  }
+  propbase, player_ai := radar_prop_ctx(session, player)
+  blips := make([dynamic]Radar_Blip, context.temp_allocator)
+  radar_gather_movers(session, world, player, propbase, player_ai, ppos[0], ppos[2], LEASH_RADIUS, &blips, nil, nil, 0)
+  fmt.printfln("  tracking %d monster(s):", len(session.leash))
+  for blip in blips {
+    state, seen := session.leash[blip.obj]
+    if !seen {
+      continue
+    }
+    name, _ := read_mover_name(session, blip.obj)
+    units, known := leash_slack(state, blip.pos)
+    slack := known ? fmt.tprintf("%.0f u left", units) : "no anchor"
+    home := state.home_source == .Unknown ? "home unknown" : fmt.tprintf("home %s", state.home_source == .Returned ? "exact" : "estimated")
+    fmt.printfln(
+      "    %-18s %s  %s%s%s",
+      name == "" ? "?" : name,
+      slack,
+      home,
+      state.have_damage ? ", engaged" : "",
+      state.returning ? ", RETURNING" : "",
+    )
+  }
+}
+
+// `hold` / `hold on|off|toggle` - the pull-geometry readout and its radar overlay.
+//
+// The numeric form of the whole question "how many can I hold and where do I stand": see the hold section
+// of leash.odin for why standing in one place is the answer and why the place moves. A readout with no
+// side effects, like `leash`; deliberately not another census, because `aggro` already counts the train
+// and `leash` already reports each member's slack and anchor confidence.
+cli_hold :: proc(session: ^Session, args: []string) {
+  if len(args) > 0 {
+    was := session.layout.hold_on
+    switch args[0] {
+    case "on":
+      session.layout.hold_on = true
+    case "off":
+      session.layout.hold_on = false
+    case "toggle":
+      session.layout.hold_on = !session.layout.hold_on
+    case:
+      fmt.eprintln("usage: hold [on|off|toggle]   (no argument prints the readout)")
+      return
+    }
+    farm_toggle_save(session)
+    if !session.layout.hold_on && was {
+      clear(&session.spawn_memory)
+      clear(&session.spawn_store_pos)
+      clear(&session.gather_cache)
+      session.spawn_memory_bound = false
+    }
+    if session.layout.hold_on {
+      fmt.println("hold overlay ON - the region you can stand in while keeping the train, plus learned spawn ground.")
+      if !leash_offsets_ready(session) {
+        fmt.eprintln("  ! inert: needs iddest_off/objid_off/destpos_off/hp_off/pos_off. fix: 'setup <name>'")
+      }
+    } else {
+      fmt.println("hold overlay OFF - remembered spawn ground dropped (it re-learns as you walk).")
+    }
+    return
+  }
+  if !session.attached {
+    fmt.eprintln("hold: not attached.")
+    return
+  }
+  if !leash_offsets_ready(session) {
+    fmt.eprintln("hold: needs iddest_off/objid_off/destpos_off/hp_off/pos_off - run 'setup <name>'.")
+    return
+  }
+  if !leash_wanted(session) {
+    fmt.println("hold: the anchor tracker is idle (it samples while 'hold on' or 'mobtint leash' is set, or the radar is open).")
+  }
+  sol, cons, dropped, blips, ppos, ok := hold_census(session)
+  if !ok {
+    fmt.eprintln("hold: could not read the world/player anchors.")
+    return
+  }
+  if !sol.known {
+    fmt.println("  nothing is chasing you with a known anchor yet, so there is no region to hold.")
+    fmt.printfln("  the shape of it when there is: stay within %.0f of each monster's spawn (%.0f flying) AND %.0f of where it was last hit.", LEASH_HOME_GROUND, LEASH_HOME_FLYING, LEASH_RETURN_TO_BEGIN)
+    return
+  }
+  fmt.printfln("  holding %d monster(s); %.0f units of room from where you stand.", sol.held, sol.here)
+  offset := engine.dist_horizontal(ppos, sol.center)
+  fmt.printfln("  best spot is %.0f units away (%.0f, %.0f) with %.0f units of room there.", offset, sol.center[0], sol.center[2], sol.slack)
+  if sol.limiter != 0 {
+    name, _ := read_mover_name(session, sol.limiter)
+    which := sol.limiter_kind == .Spawn ? "its spawn tether" : "where it was last hit"
+    fmt.printfln("  the limit is %s - %s. Everyone else has more room than that.", name == "" ? "?" : name, which)
+  }
+  for obj in dropped {
+    name, _ := read_mover_name(session, obj)
+    fmt.printfln("  ! %s cannot be kept with the rest - no single spot holds them all.", name == "" ? "?" : name)
+  }
+  exact := 0
+  for c in cons {
+    if c.exact {
+      exact += 1
+    }
+  }
+  fmt.printfln("  %d of %d limits are measured, the rest estimated from where a monster was seen resting (+-%.0f).", exact, len(cons), LEASH_WANDER_GROUND)
+
+  // What is safe to grab next. The ordering that actually maximises a pull: adding a monster whose tag
+  // point sits outside the region shrinks it for everybody, and past a point makes it unholdable.
+  listed := 0
+  for blip in blips {
+    if blip.kind != .Monster && blip.kind != .Unclassified || blip.aggro {
+      continue
+    }
+    if engine.dist_horizontal(ppos, blip.pos) > LEASH_RETURN_TO_BEGIN {
+      continue
+    }
+    state, seen := session.leash[blip.obj]
+    home_known := seen && state.home_source != .Unknown
+    after, verdict := hold_add_verdict(sol, blip.pos, state.home, home_known, seen && state.flying)
+    if verdict == .Free {
+      continue // the quiet ones are the ones you can just take
+    }
+    if listed == 0 {
+      fmt.println("  what it would cost to add one more:")
+    }
+    name, _ := read_mover_name(session, blip.obj)
+    if verdict == .Breaks {
+      fmt.printfln("    %-18s WOULD BREAK the pile from that spot", name == "" ? "?" : name)
+    } else {
+      fmt.printfln("    %-18s costs room: %.0f left instead of %.0f", name == "" ? "?" : name, after, sol.slack)
+    }
+    listed += 1
+    if listed >= 8 {
+      break
+    }
+  }
+  if listed == 0 {
+    fmt.println("  every idle monster within reach can be added for free.")
+  }
+}
+
+// `gather` / `gather clear` - where on this map to stand to reach the most monsters.
+//
+// Ranks candidate standing spots over the spawn ground learned while the hold overlay has been on. Two
+// numbers per spot and they mean different things: `live` is monsters alive right now whose home is in
+// reach - the count you can act on - while `ground` is remembered 30-unit spawn CELLS, which measures the
+// spot rather than the moment. See the gather section of leash.odin for why territory cannot be turned
+// into a monster count: respawn positions are re-randomised inside the whole spawn region every death.
+cli_gather :: proc(session: ^Session, args: []string) {
+  if len(args) > 0 && args[0] == "clear" {
+    clear(&session.spawn_memory)
+    clear(&session.spawn_store_pos)
+    clear(&session.gather_cache)
+    session.spawn_memory_bound = false
+    session.gather_at = 0
+    fmt.println("gather: remembered spawn ground cleared (it re-learns as you walk).")
+    return
+  }
+  if len(args) > 0 {
+    fmt.eprintln("usage: gather [clear]")
+    return
+  }
+  if !session.attached {
+    fmt.eprintln("gather: not attached.")
+    return
+  }
+  if !session.layout.hold_on {
+    fmt.eprintln("gather: no spawn ground is being learned - 'hold on' first, then walk the area you want ranked.")
+    return
+  }
+  where_at := "no map bound yet"
+  if session.spawn_memory_bound {
+    where_at = session.spawn_memory_map_ok \
+      ? fmt.tprintf("map %d", session.spawn_memory_map) \
+      : fmt.tprintf("world 0x%X", session.spawn_memory_world)
+  }
+  fmt.printfln("  %d spawn cell(s) remembered on %s, within %.0f units of you.", len(session.spawn_memory), where_at, GATHER_WINDOW)
+  if len(session.spawn_memory) == 0 {
+    fmt.println("  nothing learned yet: a monster has to be seen standing still for a couple of seconds.")
+    return
+  }
+  world, player, ppos, ok := tc_resolve_anchors(session)
+  if !ok {
+    fmt.eprintln("gather: could not read the world/player anchors.")
+    return
+  }
+  propbase, player_ai := radar_prop_ctx(session, player)
+  blips := make([dynamic]Radar_Blip, context.temp_allocator)
+  radar_gather_movers(session, world, player, propbase, player_ai, ppos[0], ppos[2], HOLD_STORE_RADIUS, &blips, nil, nil, 0)
+  anchors := gather_window_anchors(session, ppos)
+  gather_sites(anchors, gather_live_anchors(session, blips[:]), GATHER_WANT, &session.gather_cache)
+  session.gather_at = time.now()._nsec
+  if len(session.gather_cache) == 0 {
+    fmt.println("  no spot reaches any of it, which should be impossible - report this.")
+    return
+  }
+  fmt.printfln("  best standing spots (a %.0f-unit reach, which is one tag each with no re-hitting):", LEASH_RETURN_TO_BEGIN)
+  for site, i in session.gather_cache {
+    away := engine.dist_horizontal(ppos, site.pos)
+    fmt.printfln(
+      "    %d. (%.0f, %.0f)  %3d live  %3d ground  %.0f u room  -  %.0f units %s of you",
+      i + 1,
+      site.pos[0],
+      site.pos[2],
+      site.live,
+      site.ground,
+      site.slack,
+      away,
+      compass_bearing(ppos, site.pos),
+    )
+  }
+  fmt.printfln("  re-tagging the pile (an AOE) re-centres every %.0f circle on you, which raises the ceiling to %.0f from each spawn.", LEASH_RETURN_TO_BEGIN, LEASH_HOME_GROUND)
+  fmt.println("  'live' is what you could pull now; 'ground' is remembered spawn territory, not a monster count.")
+}
+
+// Rough compass bearing from a to b, for readouts where a number of degrees would be worse. North-up
+// like the radar: +z is north, +x is east.
+compass_bearing :: proc(from, to: [3]f32) -> string {
+  dx, dz := to[0] - from[0], to[2] - from[2]
+  if abs(dx) < 0.001 && abs(dz) < 0.001 {
+    return "right here"
+  }
+  // 8-point rose: pick the axis that dominates, then add the secondary when they are comparable.
+  north_south := dz >= 0 ? "north" : "south"
+  east_west := dx >= 0 ? "east" : "west"
+  switch {
+  case abs(dz) > abs(dx) * 2.414:
+    return north_south
+  case abs(dx) > abs(dz) * 2.414:
+    return east_west
+  case:
+    return fmt.tprintf("%s-%s", north_south, east_west)
+  }
 }
 
 // ===========================================================================
@@ -1944,6 +2282,10 @@ cli_radar :: proc(session: ^Session, args: []string) {
   rl.SetConfigFlags({.WINDOW_RESIZABLE})
   rl.InitWindow(RADAR_WIN_W, RADAR_WIN_H, "memscan")
   defer rl.CloseWindow() // raylib's own (via /WHOLEARCHIVE:raylib.lib) - see note atop this file
+  // Tells the watcher thread the map is up, so leash_tick starts sampling for the HUD's aggro gauge
+  // even when the leash TINT is not the selected one. Cleared however this proc leaves.
+  session.radar_open = true
+  defer session.radar_open = false
   rl.SetWindowMinSize(520, 420)
   // Shrink to fit a small display, and re-centre - the monitor can only be asked AFTER InitWindow,
   // since it is GLFW that answers.
@@ -2070,6 +2412,18 @@ cli_radar :: proc(session: ^Session, args: []string) {
   giants := make([dynamic]Radar_Giant)
   defer {for g in giants {delete(g.name)};delete(giants)}
   giants_at := i64(0)
+  // The hold overlay (leash.odin). Recomputed on HOLD_DRAW_NS rather than per frame, and persisted here
+  // because it barely changes: the constraint circles are WORLD-ANCHORED, so the region only moves when a
+  // monster joins the train, leaves it, or gets hit. What is recomputed every frame is the one number
+  // that does move with you - hold_worst at your live position.
+  hold_cons := make([dynamic]Hold_Constraint)
+  defer delete(hold_cons)
+  hold_dropped := make([dynamic]uintptr)
+  defer delete(hold_dropped)
+  hold_ring := make([dynamic][2]f32, HOLD_REGION_RAYS)
+  defer delete(hold_ring)
+  hold_sol: Hold_Solution
+  hold_at := i64(0)
   // Seq cursors: penya/kill events are appended by the watcher (session.*_events) and drained here into
   // pops/lasers. Seed to the current seq so a freshly-opened window doesn't replay old history. Read under
   // the lock (cli_radar is entered holding exec_mutex).
@@ -2259,6 +2613,8 @@ cli_radar :: proc(session: ^Session, args: []string) {
       if rl.IsKeyPressed(.H) {panel_enqueue(&ps, "hillshade")} // toggle terrain relief (deferred like jump)
       if rl.IsKeyPressed(.N) {panel_enqueue(&ps, "nowalk")} // toggle the no-walk overlay (same, deferred)
       if rl.IsKeyPressed(.P) {panel_enqueue(&ps, "route")} // bring the behaviour's route up to full strength
+      if rl.IsKeyPressed(.T) {panel_enqueue(&ps, "mobtint leash")} // leash tint on/off (re-issue = off)
+      if rl.IsKeyPressed(.G) {panel_enqueue(&ps, "hold toggle")} // hold region + gather sites (deferred)
       if rl.IsKeyPressed(.SPACE) && mode != .Fence {panel_enqueue(&ps, "jump")} // jump (deferred like every UI action)
       if mode != .Waypoint {
         waypoint_grab = -1 // leaving the mode mid-drag must not leave a flag stuck to the cursor
@@ -2406,6 +2762,12 @@ cli_radar :: proc(session: ^Session, args: []string) {
     focus: uintptr // currently selected target (m_pObjFocus); 0 = nothing selected
     focus_pos: [3]f32
     focus_pos_ok := false
+    // The aggro/leash gauge, recomputed from this frame's blips (see the count below the gather).
+    aggro_on_me := 0
+    aggro_have := false
+    leash_budget: f32
+    leash_fraction: f32
+    leash_have := false
     now_frame := time.now()._nsec
     if w != 0 {
       propbase, player_ai := radar_prop_ctx(session, player)
@@ -2413,10 +2775,67 @@ cli_radar :: proc(session: ^Session, args: []string) {
       if show_reach {
         radar_reach_pass(session, w, ppos, mobs[:]) // fade monsters the collision check can't reach
       }
+      // The HUD's "N on you" gauge. Free: the gather already resolved blip.aggro (m_idDest == our
+      // OBJID) for every monster it returned, so this is a count, not a second pass over the process.
+      // The leash half is layered on top of the same walk - it only needs the anchors already in hand.
+      if L.objid_off != 0 && L.iddest_off != 0 {
+        aggro_have = true
+        aggro_on_me = 0
+        leash_fraction = 0
+        for m in mobs {
+          if (m.kind != .Monster && m.kind != .Unclassified) || !m.aggro {
+            continue
+          }
+          aggro_on_me += 1
+          if state, seen := session.leash[m.obj]; seen {
+            // The RATIO stays measured at each monster's OWN position: "is this one about to break" is
+            // about where it is standing, and the client's position for it is the best answer we have.
+            if ratio, known := leash_ratio(state, m.pos); known {
+              leash_fraction = max(leash_fraction, ratio)
+            }
+          }
+        }
+      } else {
+        aggro_have = false // no objid/iddest pin: the gauge is absent rather than reporting a fake 0
+      }
+      // The hold region. Throttled (see the declarations); the constraints are cloned so the draw phase,
+      // which runs after the unlock, never reaches back into session.leash.
+      if aggro_have && now_frame - hold_at >= HOLD_DRAW_NS {
+        hold_at = now_frame
+        clear(&hold_dropped)
+        kept, sol := hold_prune(hold_constraints(session.leash, mobs[:]), &hold_dropped)
+        clear(&hold_cons)
+        append(&hold_cons, ..kept)
+        hold_sol = sol
+        if sol.known {
+          hold_region(hold_cons[:], sol.center, hold_ring[:])
+        }
+      }
+      if !aggro_have {
+        hold_sol = Hold_Solution{}
+      }
+      // THE number the gauge shows, and the only part recomputed every frame: how far you could move in
+      // the worst direction from where you are standing right now. This supersedes the per-monster
+      // minimum it used to show, which read as "how much further can I go" but was not - you can be 20
+      // units from losing one monster in one direction and have 90 in another. The two agree whenever a
+      // single monster binds, which is the common case.
+      leash_have = hold_sol.known
+      leash_budget = 0
+      if hold_sol.known {
+        excess, _ := hold_worst(hold_cons[:], ppos)
+        hold_sol.here = max(-excess, 0)
+        leash_budget = hold_sol.here
+      }
       // Map-wide giant overlay: throttled full-tile scan (giants can spawn far beyond the vision window).
       if now_frame - giants_at >= GIANT_SCAN_NS {
         radar_scan_giants(session, w, player, &giants)
         giants_at = now_frame
+      }
+      // Ranked gather sites, over the spawn ground the store has learned. Cubic in the anchor count, so
+      // it runs on its own slow throttle and the overlay draws the cache in between.
+      if L.hold_on && now_frame - session.gather_at >= GATHER_NS {
+        session.gather_at = now_frame
+        gather_sites(gather_window_anchors(session, ppos), gather_live_anchors(session, mobs[:]), GATHER_WANT, &session.gather_cache)
       }
       // Keep the collider sets fresh. allow_async keeps the frame off the ~200ms rebuild: a stale cache
       // kicks the background collider_scan_worker and serves the current one meanwhile. We drop the
@@ -2641,11 +3060,18 @@ cli_radar :: proc(session: ^Session, args: []string) {
       inv_have      = inv_have,
       inv_used      = inv_used,
       inv_cap       = inv_cap,
+      aggro_have    = aggro_have,
+      aggro_on_me   = aggro_on_me,
+      leash_have    = leash_have,
+      leash_budget  = leash_budget,
+      leash_fraction = leash_fraction,
       sfx_on        = L.sfx_on,
       nowalk_on     = L.nowalk_on,
       hillshade_on  = L.hillshade_on,
       collmem_on    = L.collider_memory_on,
       trail_on      = L.trail_on,
+      mob_tint      = L.mob_tint,
+      hold_on       = L.hold_on,
       fxlaser_on    = L.fx_laser_on,
       // Same predicate the hillshade draw itself gates on (see the nowalk_on branch above), so the
       // popup's "needs 'worldscan'" note cannot disagree with whether the relief actually renders.
@@ -2964,6 +3390,61 @@ cli_radar :: proc(session: ^Session, args: []string) {
     for s in session.fence.shapes {
       radar_draw_shape(s, cam, scale, center)
     }
+    // The hold overlay: where you can stand and still keep the whole train (leash.odin). Drawn in this
+    // layer - over the fence, under the range ring, the trail and every blip - so it can never hide a
+    // monster. The per-monster marks (who is leaving, what is safe to add) are in the blip loop below.
+    if L.hold_on {
+      // Ranked gather sites first, so the live region sits on top of them. Only the best one gets its
+      // reach circle: five overlapping 120-unit circles is not a picture anyone can read.
+      for site, i in session.gather_cache {
+        sp := radar_w2s(cam, scale, center, site.pos[0], site.pos[2])
+        col := HOLD_SITE_COL
+        if i > 0 {
+          col.a = 150
+        }
+        if i == 0 {
+          radar_ring(sp, LEASH_RETURN_TO_BEGIN * scale, rl.Color{col.r, col.g, col.b, 70})
+        }
+        // a small diamond, so a site never reads as a monster dot
+        rl.DrawLineEx({sp.x - 5, sp.y}, {sp.x, sp.y - 5}, 1.5, col)
+        rl.DrawLineEx({sp.x, sp.y - 5}, {sp.x + 5, sp.y}, 1.5, col)
+        rl.DrawLineEx({sp.x + 5, sp.y}, {sp.x, sp.y + 5}, 1.5, col)
+        rl.DrawLineEx({sp.x, sp.y + 5}, {sp.x - 5, sp.y}, 1.5, col)
+        radar_label(sp.x + 8, sp.y - 8, fmt.ctprintf("%d live / %d", site.live, site.ground), col)
+      }
+      if hold_sol.known {
+        cs := radar_w2s(cam, scale, center, hold_sol.center[0], hold_sol.center[2])
+        // The region. Fan fill first (winding may cull it - see radar_draw_camera), then the outline,
+        // which always shows, so the shape is legible either way.
+        fill := rl.Color{HOLD_COL.r, HOLD_COL.g, HOLD_COL.b, HOLD_FILL_A}
+        for i in 0 ..< len(hold_ring) {
+          j := (i + 1) % len(hold_ring)
+          a := radar_w2s(cam, scale, center, hold_ring[i][0], hold_ring[i][1])
+          b := radar_w2s(cam, scale, center, hold_ring[j][0], hold_ring[j][1])
+          rl.DrawTriangle(cs, b, a, fill) // b before a: world CCW is screen CW (radar_w2s flips z)
+          rl.DrawLineEx(a, b, 1.5, HOLD_COL)
+        }
+        // The circle that is actually squeezing you, and only that one.
+        for c in hold_cons {
+          if c.obj == hold_sol.limiter && c.kind == hold_sol.limiter_kind {
+            lc := radar_w2s(cam, scale, center, c.center[0], c.center[2])
+            radar_ring(lc, c.radius * scale, rl.Color{HOLD_LIMIT_COL.r, HOLD_LIMIT_COL.g, HOLD_LIMIT_COL.b, 90})
+            break
+          }
+        }
+        // The best spot, and how far you are off it.
+        pv := radar_w2s(cam, scale, center, ppos[0], ppos[2])
+        if engine.dist_horizontal(ppos, hold_sol.center) > 4 {
+          rl.DrawLineEx(pv, cs, 1, rl.Color{HOLD_COL.r, HOLD_COL.g, HOLD_COL.b, 110})
+        }
+        rl.DrawLineEx({cs.x - 6, cs.y}, {cs.x + 6, cs.y}, 1.5, HOLD_COL)
+        rl.DrawLineEx({cs.x, cs.y - 6}, {cs.x, cs.y + 6}, 1.5, HOLD_COL)
+        label := hold_sol.feasible \
+          ? fmt.ctprintf("hold %d  %.0f u", hold_sol.held, hold_sol.slack) \
+          : fmt.ctprintf("hold %d  losing %d", hold_sol.held, hold_sol.dropped)
+        radar_label(cs.x + 9, cs.y - 8, label, hold_sol.feasible ? HOLD_COL : HOLD_BREAK_COL)
+      }
+    }
     // sweep lane: the armed route (snapshot) and, over it, the stroke currently being painted. Drawn in
     // this layer - i.e. UNDER the attack-range ring, the trail and every blip - so a lane never hides a
     // mob. Brush width is the live attack_range, so dragging the slider re-widens the paint immediately.
@@ -3080,7 +3561,7 @@ cli_radar :: proc(session: ^Session, args: []string) {
     // picker, counted over what the radar shows. O(n^2) over tens of blips, only while the mode is on.
     hue_pack: []int
     hue_maxpack := 1 // densest pack in view -> the adaptive hue scale normalises against it
-    if L.density_hue_on {
+    if L.mob_tint == .Density {
       hr2 := density_radius(L.attack_range)
       hr2 *= hr2
       hp := make([]int, len(mobs), context.temp_allocator)
@@ -3110,6 +3591,7 @@ cli_radar :: proc(session: ^Session, args: []string) {
     // ones the reach check can't reach are drawn faded (R toggles). With density-hue on, a gate-eligible
     // mob's base red is replaced by its pack-size tint before the fence/reach dimming is applied.
     have_fence := len(session.fence.shapes) > 0
+    leash_now := time.now()._nsec // once for the whole loop; the return marker is the only reader
     for m, i in mobs {
       p := radar_w2s(cam, scale, center, m.pos[0], m.pos[2])
       col, radius := radar_blip_style(m.kind)
@@ -3119,8 +3601,26 @@ cli_radar :: proc(session: ^Session, args: []string) {
         rl.DrawCircleV(p, radius, FILTER_DIM_COL)
         continue
       }
-      if L.density_hue_on && gate_eligible {
-        col = radar_density_color(hue_pack[i], hue_maxpack)
+      // The tint modes all paint this one pixel, so they are a switch, not a stack. .Leash recomputes
+      // the ratio from the FRESH blip position rather than using one cached by the tracker: the anchors
+      // only move at 10Hz but the monster moves every frame, and the two distance calcs it costs need
+      // no process reads at all (the anchors are already in hand).
+      leash_state: Leash_State
+      if gate_eligible {
+        switch L.mob_tint {
+        case .Density:
+          col = radar_density_color(hue_pack[i], hue_maxpack)
+        case .Leash:
+          if st, seen := session.leash[m.obj]; seen {
+            leash_state = st
+            // known == false means neither anchor exists yet. The dot KEEPS ITS BASE COLOUR then, so a
+            // monster we know nothing about is never painted a reassuring green.
+            if ratio, known := leash_ratio(st, m.pos); known {
+              col = radar_leash_color(ratio)
+            }
+          }
+        case .None:
+        }
       }
       if have_fence && gate_eligible && !fence_geom_contains(session.fence, m.pos[0], m.pos[2]) {
         col = rl.Color{90, 96, 105, 200} // outside the fence -> dimmed (would be skipped)
@@ -3134,6 +3634,26 @@ cli_radar :: proc(session: ^Session, args: []string) {
       if m.aggro {
         radar_ring(p, radius + 4, AGGRO_COL)
       }
+      // Leash-return marker: this monster just gave up and is walking home. Drawn as a fading ring plus
+      // a line to the home point, because the line is the whole proof - the destination it is walking to
+      // IS the m_vPosBegin the tracker just latched, so watching the line land where the monster stops is
+      // how you tell a correct anchor from a guessed one. See leash.odin.
+      if L.mob_tint == .Leash && leash_state.returning {
+        age := leash_now - leash_state.returning_at
+        if age >= 0 && age < LEASH_RETURN_MARK_NS {
+          fade := 1 - f32(age) / f32(LEASH_RETURN_MARK_NS)
+          mark := LEASH_RETURN_COL
+          mark.a = u8(f32(LEASH_RETURN_COL.a) * fade)
+          radar_ring(p, radius + 7, mark)
+          hp_screen := radar_w2s(cam, scale, center, leash_state.home[0], leash_state.home[2])
+          rl.DrawLineEx(p, hp_screen, 1.5, mark)
+        }
+      }
+      // NO PER-MONSTER HOLD MARKS, deliberately. Rings reading "this one would cost you room" answer a
+      // question nobody stops to ask: a pull is collect-everything-then-kill at speed, not a sequence of
+      // decisions taken while reading a map. The geometry that ranking encoded now lives where it can act
+      // without being looked at - pull_best refuses a clump that would cost the pile (script_blocks.odin)
+      // - and what stays on screen is the region itself, which is for choosing a spot between runs.
       if m.kind == .Player && m.has_angle {
         radar_draw_arrow(p, m.angle, 11, 4, col) // other players get a facing arrow too
       }

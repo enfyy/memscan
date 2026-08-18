@@ -63,6 +63,7 @@ ICON_ZONE :: rune(0xe162) // select_all   - the zone editor (an area, not a pen)
 ICON_FLAG :: rune(0xe153) // flag         - the waypoint route editor (and the editor's import button)
 ICON_INVENTORY :: rune(0xf19c) // backpack     - bag gauge (0xe1a1 'inventory_2' read as an archive box)
 ICON_PENYA :: rune(0xe263) // monetization - penya gauge
+ICON_AGGRO :: rune(0xe1b3) // gps_fixed    - the "N monsters have you targeted" gauge (a lock-on reticle)
 ICON_LOCATION :: rune(0xe55c) // my_location  - recenter on the player (the map convention)
 ICON_SETTINGS :: rune(0xe8b8) // settings     - the setup traffic light
 // behaviour surface (transport + browser)
@@ -144,6 +145,7 @@ ICON_ALL := [?]rune {
   ICON_CLOSE,
   ICON_SMART_TOY,
   ICON_BUSINESS_CENTER,
+  ICON_AGGRO,
   ICON_HELP,
   ICON_STATS,
   ICON_TROPHY,
@@ -274,6 +276,15 @@ Gui_Frame :: struct {
   inv_have:      bool,
   inv_used:      int,
   inv_cap:       int,
+  // "N on you": how many monsters have US as their m_idDest right now. Its own fact, shown whenever
+  // the aggro pins exist. The leash_* half is the same gauge's BAR - how close the nearest-to-giving-up
+  // of them is to turning around (leash.odin) - and is absent until the tracker holds an anchor, in
+  // which case the gauge still shows the count with an empty bar rather than inventing a budget.
+  aggro_have:    bool,
+  aggro_on_me:   int,
+  leash_have:    bool,
+  leash_budget:  f32, // world units you could move in the WORST direction from where you stand (hold_worst)
+  leash_fraction: f32, // 0..1, how far through its leash the nearest-to-giving-up one is (the bar fill)
   // toolbar state
   sfx_on:        bool,
   nowalk_on:     bool,
@@ -283,6 +294,8 @@ Gui_Frame :: struct {
   hillshade_on:    bool,
   collmem_on:      bool,
   trail_on:        bool,
+  mob_tint:        Radar_Mob_Tint, // which monster-dot tint is painting (the two Overlays rows below)
+  hold_on:         bool, // the hold-region / gather overlay (leash.odin), which is a region, not a tint
   // The behaviour's route: which one is being drawn (temp clone, "" = none) and whether the overlay is
   // turned up. The route is drawn faintly regardless - see cli_route.
   route_name:      string,
@@ -1380,6 +1393,13 @@ GUI_OVERLAYS := [?]Gui_Overlay {
   {"Behaviour route  (P)", "route", proc(f: ^Gui_Frame) -> bool {return f.route_overlay_on}},
   {"Player trail", "trail", proc(f: ^Gui_Frame) -> bool {return f.trail_on}},
   {"Kill laser", "fxlaser", proc(f: ^Gui_Frame) -> bool {return f.fxlaser_on}},
+  // The two monster-dot tints. They are ONE enum (only one can paint a dot), so they read as radio
+  // buttons that happen to live in a checkbox list - which works because `mobtint` turns off the mode
+  // that is already on, making a second click on the lit row do exactly what its checkbox implies.
+  {"Mob tint: density", "mobtint density", proc(f: ^Gui_Frame) -> bool {return f.mob_tint == .Density}},
+  {"Mob tint: leash  (T)", "mobtint leash", proc(f: ^Gui_Frame) -> bool {return f.mob_tint == .Leash}},
+  // Not a tint but a region, so it composes with either of the two above rather than competing.
+  {"Hold region  (G)", "hold toggle", proc(f: ^Gui_Frame) -> bool {return f.hold_on}},
 }
 
 // True if the map is drawing ANY optional layer - the button's lit state, so the toolbar answers
@@ -1558,7 +1578,7 @@ gui_setup_state :: proc(f: ^Gui_Frame) -> (Gui_Setup_State, cstring) {
 // widget's height, 0 when it is off. The gauges sit directly on top of it.
 @(private = "file")
 gui_gauges :: proc(f: ^Gui_Frame, bottom_offset: f32) {
-  if !f.penya_show && !f.inv_have {
+  if !f.penya_show && !f.inv_have && !f.aggro_have {
     return
   }
   vp := imgui.GetMainViewport()
@@ -1590,6 +1610,31 @@ gui_gauges :: proc(f: ^Gui_Frame, bottom_offset: f32) {
       }
       frac := f.inv_cap > 0 ? f32(f.inv_used) / f32(f.inv_cap) : 0
       gui_gauge(ICON_BUSINESS_CENTER, frac, fmt.ctprintf("%d / %d", f.inv_used, f.inv_cap), col, pulse)
+    }
+    if f.aggro_have {
+      // Three facts in one gauge because they are one question - how is my train doing. The COUNT is its
+      // size; the BAR is how much of its leash the nearest-to-giving-up member has spent, so it fills as
+      // you drag them and goes red just before the first one turns around; and the UNITS are how far you
+      // could move in the worst direction from where you stand without losing anybody (hold_worst, see
+      // leash.odin's hold section). Same shape as the two gauges above: a bar filling up is bad, red +
+      // pulsing at the point where it costs you something.
+      //
+      // The units are deliberately the JOINT number rather than the tightest single monster's slack,
+      // which is what this showed first and which quietly answered a different question - you can be 20
+      // units from losing one monster in one direction and have 90 in another. They agree whenever one
+      // monster binds, which is most of the time.
+      pulse := f32(0)
+      col := COL_ACCENT
+      if f.leash_have && f.leash_fraction >= LEASH_WARN_FRACTION {
+        pulse = f32(0.5 + 0.5 * math.sin(rl.GetTime() * 8.0))
+        col = COL_BAD
+      }
+      // Without an anchor there is no honest budget, so the bar stays empty and only the count shows.
+      value :=
+        f.leash_have \
+        ? fmt.ctprintf("%d on you   %.0f u", f.aggro_on_me, f.leash_budget) \
+        : fmt.ctprintf("%d on you", f.aggro_on_me)
+      gui_gauge(ICON_AGGRO, f.leash_have ? f.leash_fraction : 0, value, col, pulse)
     }
   }
   imgui.End()

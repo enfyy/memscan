@@ -1,6 +1,7 @@
 package flyff
 
 import "core:fmt"
+import "core:math"
 import "core:os"
 import "core:strconv"
 import "core:strings"
@@ -211,6 +212,73 @@ waypoint_route_advance :: proc(set: Waypoint_Set, stop, pass: int) -> (next_stop
     return count - 1, next_pass, true
   }
   return next_stop, next_pass, false
+}
+
+// WHERE THE PATROL CURSOR SHOULD PICK THE ROUTE BACK UP after something dragged the character off it.
+//
+// The stop the cursor is holding is the one that was OWED when a monster interrupted, and walking back
+// to it is the single most obstacle-prone thing a route behaviour does: the fight has usually carried
+// you past it, or around the very prop the return line goes through. For a farming LOOP that walk is
+// also pointless - the stops are there to sweep ground, not to be visited in order - so this hands back
+// the stop that is actually nearest from where the fight left you.
+//
+// FORWARD ONLY, AND NOT FAR. The candidates are the owed stop and the next <lookahead> after it, walked
+// with waypoint_route_advance so sections, repeats and `once` all mean here exactly what they mean
+// everywhere else. Never backwards, because a monster chased behind you would otherwise rewind the
+// cursor, and the next one would rewind it again - a loop that never advances. Never further than the
+// look-ahead, because "nearest stop anywhere on the route" would let one long chase skip most of a lap.
+//
+// THE LAP BOUNDARY COUNTS AS BACKWARDS, which is the part that is easy to miss: on a short loop the
+// walk comes back round to a stop you have already passed within a few hops, and "the nearest stop
+// ahead" would then happily be the one behind you, reached the long way. So the candidate walk stops
+// the moment the cursor would go anywhere at or before where it started. A section rewinding for its
+// next pass ends it for the same reason - skipping into a repeat would quietly cost the route a pass.
+//
+// A GAIN IS REQUIRED. Switching costs the ordering the route was drawn in, so it has to buy something:
+// the nearest candidate must beat the owed stop by <gain> units or the cursor does not move. That is
+// what keeps a route walked normally - where the next stop IS the nearest one - from quietly skipping
+// stops whenever two of them happen to sit near each other.
+//
+// Pure, like waypoint_route_advance and for the same reason: the selftest drives it over a synthetic
+// set rather than asking somebody to watch a character walk.
+waypoint_route_rejoin :: proc(
+  set: Waypoint_Set,
+  stop, pass: int,
+  pos: [2]f32,
+  lookahead: int,
+  gain: f32,
+) -> (
+  next_stop, next_pass: int,
+) {
+  count := len(set.waypoints)
+  if count == 0 {
+    return stop, pass
+  }
+  flat_distance :: proc(a, b: [2]f32) -> f32 {
+    dx, dz := a[0] - b[0], a[1] - b[1]
+    return math.sqrt(dx * dx + dz * dz)
+  }
+  here := clamp(stop, 0, count - 1)
+  owed := flat_distance(set.waypoints[here].position, pos)
+  best_stop, best_pass, best := here, pass, owed
+  cursor, cursor_pass := here, pass
+  for _ in 0 ..< lookahead {
+    next, next_p, done := waypoint_route_advance(set, cursor, cursor_pass)
+    if done {
+      break // a `once` route has run out of route - there is nothing further to rejoin at
+    }
+    if next <= here {
+      break // wrapped past the end, or a section rewound - either way that is not ahead of us
+    }
+    cursor, cursor_pass = next, next_p
+    if d := flat_distance(set.waypoints[cursor].position, pos); d < best {
+      best_stop, best_pass, best = cursor, cursor_pass, d
+    }
+  }
+  if best > owed - gain {
+    return here, pass // nothing worth breaking the route's order for
+  }
+  return best_stop, best_pass
 }
 
 // ===========================================================================
@@ -906,8 +974,39 @@ waypoint_route_selftest :: proc() {
     check("a section resolves to the head of its first run", {named(set, "W")}, {1}, &fails)
   }
 
+  // 8. Rejoining a loop where you are standing, rather than walking back to the stop that was owed.
+  //    Eight stops in a straight line 100 units apart, so "which one is nearest" has an answer anybody
+  //    can check by reading the coordinates - and enough of them that the look-ahead is a real bound.
+  {
+    set := build({"", "", "", "", "", "", "", ""}, false, {})
+    defer waypoint_set_free(&set)
+    for i in 0 ..< len(set.waypoints) {
+      set.waypoints[i].position = {f32(i) * 100, 0}
+    }
+    rejoin :: proc(set: Waypoint_Set, stop: int, x: f32) -> int {
+      next, _ := waypoint_route_rejoin(set, stop, 0, {x, 0}, PATROL_REJOIN_LOOKAHEAD, PATROL_REJOIN_GAIN)
+      return next
+    }
+    // The fight ended past stop 1: carry on from 3 rather than walking back down the line.
+    check("it rejoins at the nearest stop ahead", {rejoin(set, 1, 310)}, {3}, &fails)
+    // Standing where we were going anyway: nothing to gain, so the cursor does not move. This is the
+    // case that must hold on every normal leg, or the mode would skip stops for free.
+    check("a route walked normally is not re-cursored", {rejoin(set, 2, 190)}, {2}, &fails)
+    // BACKWARDS IS NEVER AN ANSWER. Dragged back to stop 0's doorstep while owing 3, the cursor holds -
+    // rewinding here is what turns a loop into a character that ping-pongs and never finishes a lap.
+    // (Stop 0 is reachable "forward" by wrapping, which is exactly the trap the lap boundary closes.)
+    check("it never rewinds the cursor", {rejoin(set, 3, 10)}, {3}, &fails)
+    // The look-ahead is a real bound: standing on stop 7 while owing 0, the nearest REACHABLE candidate
+    // is 5, not 7. One long chase must not be able to skip most of a lap.
+    check("the look-ahead bounds the skip", {rejoin(set, 0, 700)}, {5}, &fails)
+    // A `once` route rejoins the same way, but has nowhere to rejoin once it has run out of route.
+    set.once = true
+    check("a once route still rejoins forward", {rejoin(set, 1, 310)}, {3}, &fails)
+    check("a once route does not rejoin past the end", {rejoin(set, 7, 705)}, {7}, &fails)
+  }
+
   if fails == 0 {
-    fmt.println("  PASS: routes wrap or stop, sections repeat (split runs included), a repeat at the end still terminates, and a name resolves to one stop")
+    fmt.println("  PASS: routes wrap or stop, sections repeat (split runs included), a repeat at the end still terminates, a name resolves to one stop, and rejoin only ever moves the cursor forward, within its look-ahead, and only for real ground")
   }
 }
 

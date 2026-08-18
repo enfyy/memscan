@@ -153,6 +153,8 @@ layout_set_field :: proc(layout: ^Flyff_Layout, key: string, v: u64) -> bool {
     layout.iddest_off = i64(v)
   case "forward_off":
     layout.forward_off = i64(v)
+  case "typeflag_off":
+    layout.typeflag_off = i64(v)
   case "dplay_destpos_off":
     layout.dplay_destpos_off = i64(v)
   case "sendsnapshot_rva":
@@ -203,7 +205,8 @@ flyff_save_cfg :: proc(layout: Flyff_Layout, path: string) -> bool {
   fmt.sbprintfln(&b, "density_on=%d", layout.density_on ? 1 : 0)
   fmt.sbprintfln(&b, "density_min_gain=%d", layout.density_min_gain)
   fmt.sbprintfln(&b, "density_max_detour=%v", layout.density_max_detour)
-  fmt.sbprintfln(&b, "density_hue_on=%d", layout.density_hue_on ? 1 : 0)
+  fmt.sbprintfln(&b, "mob_tint=%s", mob_tint_name(layout.mob_tint))
+  fmt.sbprintfln(&b, "hold_on=%d", layout.hold_on ? 1 : 0)
   fmt.sbprintfln(&b, "preselect_on=%d", layout.preselect_on ? 1 : 0)
   fmt.sbprintfln(&b, "reach_gate_on=%d", layout.reach_gate_on ? 1 : 0)
   fmt.sbprintfln(&b, "stuck_on=%d", layout.stuck_on ? 1 : 0)
@@ -417,7 +420,20 @@ flyff_load_cfg :: proc(layout: ^Flyff_Layout, path: string) -> bool {
     // Persisted runtime toggles, bool-parsed. Deliberately NOT in layout_set_field: bgkeys is
     // session-mirrored (its CLI toggle keeps both sides in sync; a raw `set` would silently desync),
     // and sfx/fxlaser have their own commands.
-    if key == "bgkeys_on" || key == "sfx_on" || key == "fx_laser_on" || key == "trail_on" || key == "stats_on" || key == "route_overlay_on" || key == "hillshade_on" || key == "nowalk_on" || key == "collider_memory_on" || key == "collider_memory_map" || key == "density_hue_on" || key == "density_on" || key == "preselect_on" || key == "reach_gate_on" || key == "stuck_on" {
+    // The monster-dot tint is an enum now (mob_tint). density_hue_on was its bool predecessor and is
+    // still READ so an existing flyff.cfg keeps the mode the user left it in; it is no longer written,
+    // so the key retires itself on the next save.
+    if key == "mob_tint" {
+      layout.mob_tint = mob_tint_parse(val) or_else layout.mob_tint
+      continue
+    }
+    if key == "density_hue_on" {
+      if val == "1" || strings.equal_fold(val, "true") || strings.equal_fold(val, "on") {
+        layout.mob_tint = .Density
+      }
+      continue
+    }
+    if key == "bgkeys_on" || key == "sfx_on" || key == "fx_laser_on" || key == "trail_on" || key == "stats_on" || key == "route_overlay_on" || key == "hillshade_on" || key == "nowalk_on" || key == "collider_memory_on" || key == "collider_memory_map" || key == "density_on" || key == "preselect_on" || key == "reach_gate_on" || key == "stuck_on" || key == "hold_on" {
       bv := val == "1" || strings.equal_fold(val, "true") || strings.equal_fold(val, "on")
       switch key {
       case "bgkeys_on":
@@ -448,8 +464,8 @@ flyff_load_cfg :: proc(layout: ^Flyff_Layout, path: string) -> bool {
         layout.collider_memory_on = bv
       case "collider_memory_map":
         layout.collider_memory_map = bv
-      case "density_hue_on":
-        layout.density_hue_on = bv
+      case "hold_on":
+        layout.hold_on = bv
       }
       continue
     }
@@ -658,6 +674,38 @@ cli_status_full :: proc(session: ^Session) {
     fmt.println("       [OK] m_bActiveNeuz held TRUE - key_down W/A/S/D work with the game in the background.")
   } else {
     fmt.println("       [--] pinned but off - 'bgkeys on' to hold the client's input pass open.")
+  }
+
+  // --- Leash tracking (radar mob tint + the "N on you" HUD gauge) ---
+  // No finder of its own: every offset it needs is pinned by 'setup' for other reasons, and typeflag_off
+  // is DERIVED from iddest_off rather than found. Listed anyway, because "the tint does nothing" has to
+  // have an answer here rather than in the source.
+  fmt.println("")
+  fmt.println("LEASH TRACKING (radar 'mobtint leash' + the aggro/leash HUD gauge) - OPTIONAL:")
+  if leash_offsets_ready(session) {
+    typeflag_off := leash_typeflag_off(session)
+    derived := L.typeflag_off == 0 ? " (derived from iddest_off)" : " (pinned by hand)"
+    fmt.printfln("  [OK] anchors trackable - reads pos/hp/iddest/destpos/objid, all already pinned.")
+    fmt.printfln("       typeflag_off=0x%X%s - only OBJTYPE_FLYING is read off it (spawn tether 150 vs 210).", typeflag_off, derived)
+    fmt.printfln("       tracking %d monster(s) right now; mob tint = %s.", len(session.leash), mob_tint_name(L.mob_tint))
+    if !leash_wanted(session) {
+      fmt.println("       [--] idle: it only samples while 'mobtint leash' is on or the radar is open.")
+    }
+  } else {
+    fmt.println("  [--] INERT - needs pos_off/hp_off/iddest_off/destpos_off/objid_off. fix: 'setup <name>' (+ 'findmove').")
+  }
+  fmt.println("       NB both thresholds are SERVER-side (CAIMonster), so the readout is RECONSTRUCTED:")
+  fmt.printfln("       %.0f from spawn (%.0f flying), %.0f from where it was last hit. See 'leash'.", LEASH_HOME_GROUND, LEASH_HOME_FLYING, LEASH_RETURN_TO_BEGIN)
+  if L.hold_on {
+    ground := "no map bound yet"
+    if session.spawn_memory_bound {
+      ground = session.spawn_memory_map_ok \
+        ? fmt.tprintf("map %d", session.spawn_memory_map) \
+        : fmt.tprintf("world 0x%X", session.spawn_memory_world)
+    }
+    fmt.printfln("  [OK] hold overlay ON - %d spawn cell(s) remembered on %s ('gather' ranks them).", len(session.spawn_memory), ground)
+  } else {
+    fmt.println("  [--] hold overlay OFF - no hold region, and no spawn ground is being learned ('hold on').")
   }
 
   // --- Sweep mode (painted route; per-run state, nothing persisted) ---

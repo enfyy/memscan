@@ -173,6 +173,33 @@ Session :: struct {
   death_watch_deaths: [dynamic]Death_Watch_Verdict,
   death_watch_at:     i64, // last sweep (nsec); the throttle baseline
 
+  // Leash tracking (leash_tick, leash.odin): per-monster estimates of the two server-side anchors that
+  // decide when it gives up the chase and runs home. Keyed by the CObj* the blips already carry, so the
+  // 60fps radar draw is a map lookup with no extra process reads; the stored objid is what catches a
+  // recycled address. Only ticks while something can display it (leash_wanted). Reset on attach.
+  leash:              map[uintptr]Leash_State,
+  leash_at:           i64, // last sweep (nsec); the throttle baseline
+
+  // Remembered spawn GROUND on the current map (spawn_store_tick, leash.odin): 30-unit cells a monster
+  // was seen resting on, which is where they live. Bound to one map and dropped when it changes, exactly
+  // like collider_memory - a resting monster re-teaches its cell within seconds, so none of this is worth
+  // persisting. Only collected while the hold overlay is on, which is what pays for its wide sweep.
+  // Feeds gather_sites, cached in gather_cache because that solver is cubic in the anchor count.
+  spawn_memory:        [dynamic]Spawn_Anchor,
+  spawn_memory_bound:  bool, // the store currently belongs to a map (the three ids below are meaningful)
+  spawn_memory_map:    u32,
+  spawn_memory_map_ok: bool, // false when landwidth_off isn't pinned - then the CWorld* is the identity
+  spawn_memory_world:  uintptr,
+  spawn_store_at:      i64, // last wide sweep (nsec)
+  spawn_store_pos:     map[uintptr][3]f32, // previous sweep's positions: the standing-still test
+  gather_cache:        [dynamic]Gather_Site,
+  gather_at:           i64,
+
+  // Is the radar window up? Written by cli_radar around its own loop. The leash tracker reads it to
+  // decide whether to sample at all - the HUD gauge's leash bar is the only consumer that does not
+  // already imply a tint mode, and sampling for a window nobody opened is pure cost.
+  radar_open:         bool,
+
   // findmurderer (recon.odin): the armed sampler that pins murderer_off + idplayer_off, turning the
   // watch's aggro/damage guess into the client's own answer. It cannot run from a standing start - the
   // evidence only exists on a corpse - so it arms here and the death watch feeds it. Freed on close.

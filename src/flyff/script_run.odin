@@ -726,6 +726,7 @@ script_cmd_selftest :: proc(session: ^Session) {
   script_selftest_roundtrip()
   name_list_selftest()
   waypoint_route_selftest()
+  walk_watch_selftest()
   ladder_density_selftest()
   ladder_avoid_selftest()
   pull_best_selftest()
@@ -733,6 +734,8 @@ script_cmd_selftest :: proc(session: ^Session) {
   script_selftest_alert()
   stats_selftest()
   death_watch_selftest()
+  leash_selftest()
+  hold_selftest()
   interaction_selftest()
   // Last, and called from here rather than chained off the end of the others, because they are the
   // sections that need the SESSION - they write and read real variables.

@@ -310,6 +310,34 @@ Step_Scratch :: struct {
   hp_drop_at:  i64,     // when that HP last FELL - the combat-grace stamp
   probe_at:    i64,     // next reach-probe deadline
   fails:       int,     // consecutive failed probes (debounce) / side-step attempts
+  // The motion clock (see the walk-stall watch). Separate from `best`/`progress_at` because they answer
+  // different questions: those watch the DISTANCE to the waypoint, these watch whether the character is
+  // covering ground at all. walk_motion_ref is where it last demonstrably was, walk_moved_at when, and
+  // walk_samples how many consecutive polls have seen it there since - a leg that was not being polled
+  // has not been observed, and must not be judged.
+  walk_motion_ref: [3]f32,
+  walk_moved_at:   i64,
+  walk_samples:    int,
+  // When a NEW destination was last written for this step - the grace, because the character turns
+  // before it walks. Only a change of direction earns one, which is why re-stating the same
+  // destination has a stamp of its own rather than sharing this.
+  walk_aimed_at:   i64,
+  // When the current destination was last re-stated. A rate limit and nothing else: it must never feed
+  // a clock, or a walk that keeps being taken off us could be re-issued forever and never judged.
+  walk_reaimed_at: i64,
+  // When the motion clock was last sampled. A long gap means this step was not running, which is not
+  // the same fact as the character not moving - see walk_motion_tick.
+  walk_ticked_at:  i64,
+  // Free recovery rungs spent on the current stall. Re-earned by actually getting closer, so one jam is
+  // one nudge however long the leg is.
+  walk_nudges:     int,
+  // When the current unproductive stretch began - the wall-clock budget above the rung count, so a leg
+  // whose rungs are cheap (a jam is called in under a second) still cannot grind forever.
+  walk_stall_since: i64,
+  // A patrol leg's closest approach to the STOP, as opposed to `best` which tracks whatever point is
+  // being walked to right now. Ground made toward the stop is what proves a recovery worked, and it is
+  // the only thing that buys back the rungs the recovery spent.
+  leg_best:    f32,
   // Progress against the TARGET, as opposed to `best`/`progress_at` which watch the current WAYPOINT.
   // approach needs both: reaching every waypoint you aim at while the mob walks away from you at the
   // same speed is perfect waypoint progress and no progress at all, and the waypoint watchdog cannot
@@ -1163,6 +1191,10 @@ ACTIONS := [?]Action_Def {
     kind = .Patrol, name = "patrol", title = "Patrol a route", cat = .Move, params = PARAMS_PATROL[:], can_fail = true,
     blurb = "walk to the next stop of a saved route, then hand control back - so anything more urgent gets its turn between stops. " +
     "A stop is owed until it is REACHED: a blocked leg jumps, then steps around, and the route stops rather than skipping on",
+    // The reach gate decides whether the collision oracle gets to pick which SIDE a blocked leg steps
+    // around to (walk_step_side). Off means its readings are disowned on this map, so the side-steps
+    // alternate blindly instead - still a recovery, just without an opinion behind it.
+    reads = {.Reach_Gate},
     avail = avail_moveto, start = act_patrol_start, poll = act_patrol_poll, exit = act_patrol_exit,
   },
   {
@@ -2019,6 +2051,422 @@ script_consume_batch :: proc(ctx: ^Behaviour_Context) -> bool {
   return true
 }
 
+// --- the walk-stall watch -------------------------------------------------------------------------
+//
+// One answer to "is this walk going anywhere", shared by every block that writes a destination and
+// waits. It exists because the old answer - the distance to the destination stopped dropping for 2.5s -
+// is one measurement being asked to cover three different situations, and it is a poor fit for two
+// of them:
+//
+//   JAMMED. Pressing into a rock. The character covers no ground whatsoever, and a walking character
+//   covers ground constantly, so this needs nothing like 2.5 seconds to establish - and it is the one
+//   that looks wrong from the outside. Nobody walks into a wall for five seconds.
+//
+//   ADRIFT. Sliding along that rock, or circling it. Ground is being covered, the destination is not
+//   getting closer. Ambiguous - a legitimate detour looks the same for a moment - so this keeps the
+//   full 2.5s window it always had.
+//
+//   DISARMED. Not blocked at all: the destination we wrote is not the one the client is walking any
+//   more, because an attack re-pointed m_idDest at a mob or something cleared m_vDestPos. The old
+//   watchdog counted this as an obstacle and spent recovery rungs on it. Re-issuing the destination
+//   fixes it outright, and costs one memory read to tell apart from the case above.
+//
+// Splitting them is what sharpens the detector in both directions at once: the obvious case is called
+// three times faster, and two classes of false positive stop reaching the recovery ladder at all.
+Walk_Progress :: enum {
+  Moving, // fine, or not yet judgeable
+  Disarmed, // the client is not walking OUR destination - re-issue it, this is not an obstacle
+  Jammed, // covering no ground with a destination armed - the fast verdict
+  Adrift, // moving, but not closing on the destination - the old plateau
+}
+
+walk_stall_reason :: proc(progress: Walk_Progress) -> string {
+  #partial switch progress {
+  case .Jammed:
+    return "pressing into something"
+  case .Adrift:
+    return "moving but not closing"
+  }
+  return "stalled"
+}
+
+// Sample the motion clock. Called once per poll by every block that walks, BEFORE any decision, so the
+// clock reflects polls rather than wall time - see walk_samples.
+//
+// Measured against the last position we saw real movement from rather than against the previous poll:
+// per-poll deltas are small enough that read jitter alone could keep re-arming the clock forever, which
+// is the failure mode that makes a motion watchdog quietly never fire.
+walk_motion_tick :: proc(sc: ^Step_Scratch, ppos: [3]f32, now: i64) {
+  // A GAP MEANS THE STEP WAS NOT RUNNING. Whatever had control in the meantime moved the character, or
+  // did not, and neither is evidence about a walk nobody was watching - so the observation starts over
+  // from here rather than counting the interruption as time spent standing still.
+  gap := sc.walk_ticked_at != 0 && now - sc.walk_ticked_at > WALK_OBSERVE_GAP_NS
+  sc.walk_ticked_at = now
+  if gap {
+    sc.walk_motion_ref = ppos
+    sc.walk_moved_at = now
+    sc.walk_samples = 0
+    return
+  }
+  if engine.dist_horizontal(ppos, sc.walk_motion_ref) >= WALK_MOTION_EPS {
+    sc.walk_motion_ref = ppos
+    sc.walk_moved_at = now
+    sc.walk_samples = 0
+    return
+  }
+  sc.walk_samples += 1
+}
+
+// Has the character covered no ground for <window>? <window> is the caller's, because what a stall
+// costs differs: a route leg steps around one, an approach drops the mob.
+walk_jammed :: proc(sc: ^Step_Scratch, now: i64, window: i64) -> bool {
+  return(
+    sc.walk_samples >= WALK_JAM_MIN_SAMPLES &&
+    now - sc.walk_aimed_at >= WALK_AIM_GRACE_NS &&
+    now - sc.walk_moved_at >= window \
+  )
+}
+
+// Is the client still walking the destination we wrote? Three ways it is not: m_idDest points at an
+// object again (an attack takes the mover over), m_vDestPos is the client's own empty sentinel (the
+// walk was cleared), or it is simply somewhere else (another writer won).
+//
+// EVERY FAILURE PATH ANSWERS TRUE. A read that did not happen is not evidence that the walk was
+// cancelled, and the cost of being wrong in that direction is a re-issued destination - the cost of
+// being wrong in the other is a stall that is never diagnosed.
+walk_dest_armed :: proc(session: ^Session, wp: [3]f32) -> bool {
+  L := session.layout
+  if L.destpos_off == 0 || L.iddest_off == 0 {
+    return true // unpinned - and nothing wrote a destination either, so there is nothing to check
+  }
+  handle := session.proc_info.handle
+  player := read_ptr_at(handle, session.proc_info.base + L.player_rva, engine.Value_Type.U32)
+  if player == 0 {
+    return true
+  }
+  iddest, iok := engine.read_value(handle, player + uintptr(L.iddest_off), .U32)
+  if !iok {
+    return true
+  }
+  if u32(engine.value_as_u64(.U32, iddest)) != 0xFFFFFFFF {
+    return false // m_idDest is an object - the mover is chasing something, not walking our point
+  }
+  dest, dok := engine.read_vec3(handle, player + uintptr(L.destpos_off))
+  if !dok {
+    return true
+  }
+  if dest[0] == 0 && dest[2] == 0 {
+    return false // the client's own IsEmptyDestPos sentinel: this mover has no destination
+  }
+  return engine.dist_horizontal(dest, wp) <= WALK_DEST_MATCH
+}
+
+// Arm the watch on a NEW destination - a fresh leg, or a side-step onto a different line. Both clocks
+// restart, because a new direction deserves to be judged on its own: the character may well have been
+// stuck solid a moment ago and that says nothing about this line.
+//
+// The caller writes the destination; this records what was aimed at. Keeping the two apart is what lets
+// a block decide what to do about a refused write (fence, unresolved player) instead of having a
+// watchdog swallow it.
+walk_watch_arm :: proc(ctx: ^Behaviour_Context, sc: ^Step_Scratch, ppos: [3]f32, wp: [3]f32) {
+  sc.wp = wp
+  sc.best = engine.dist_horizontal(ppos, wp)
+  sc.progress_at = ctx.now
+  sc.walk_motion_ref = ppos
+  sc.walk_moved_at = ctx.now
+  sc.walk_samples = 0
+  sc.walk_aimed_at = ctx.now
+  sc.walk_nudges = 0
+}
+
+// Say it again: re-state the destination already being walked, for the .Disarmed case where something
+// took the mover off it.
+//
+// IT TOUCHES NO CLOCK AT ALL, and that is the whole of its contract. Every clock here is evidence about
+// the character, and re-issuing a destination is evidence about nothing - so a client that keeps
+// dropping it, or takes it and still does not move, keeps accumulating exactly the evidence it should
+// and is called JAMMED on schedule. The version of this that refreshed the aim grace could never reach
+// a verdict at all: 200ms of rate limit against a 350ms grace is a watchdog that looks like it is
+// working while it does nothing, which is precisely what the selftest caught it doing.
+walk_watch_reaim :: proc(ctx: ^Behaviour_Context, sc: ^Step_Scratch, ppos: [3]f32) -> bool {
+  if ctx.now - sc.walk_reaimed_at < WALK_REAIM_NS {
+    return true // just did; the client gets a moment to act on it before being told again
+  }
+  sc.walk_reaimed_at = ctx.now
+  if !write_dest_pos(ctx.session, ppos, sc.wp) {
+    return false
+  }
+  remote_send_snapshot(ctx.session)
+  return true
+}
+
+// The first rung of a recovery ladder: state the destination again and let the caller jump.
+//
+// A FULL RE-ARM, unlike the reaim above, and the difference is that a jump changes the situation - you
+// land somewhere, quite possibly on top of the step you were pressed against - so the walk has earned
+// another window to prove itself in. What it does not earn is another free rung: the nudge count is
+// carried across the re-arm, and only real ground gained gives it back.
+walk_watch_nudge :: proc(ctx: ^Behaviour_Context, sc: ^Step_Scratch, ppos: [3]f32) -> bool {
+  if !write_dest_pos(ctx.session, ppos, sc.wp) {
+    return false
+  }
+  remote_send_snapshot(ctx.session)
+  spent := sc.walk_nudges + 1
+  walk_watch_arm(ctx, sc, ppos, sc.wp)
+  sc.walk_nudges = spent
+  return true
+}
+
+// The verdict for one poll of a walk with somewhere specific to be. Order matters: the jam clock is
+// asked before the destination read-back, so a client that keeps dropping a destination it will not
+// walk still ends up JAMMED rather than re-armed every 200ms forever.
+walk_watch_poll :: proc(ctx: ^Behaviour_Context, sc: ^Step_Scratch, ppos: [3]f32) -> Walk_Progress {
+  walk_motion_tick(sc, ppos, ctx.now)
+  d := engine.dist_horizontal(ppos, sc.wp)
+  if d < sc.best - PROGRESS_EPS {
+    sc.best = d
+    sc.progress_at = ctx.now
+    sc.walk_nudges = 0 // the free rung is re-earned by actually getting closer
+    return .Moving
+  }
+  if walk_jammed(sc, ctx.now, WALK_JAM_NS) {
+    return .Jammed
+  }
+  // Only asked of a character that has stopped moving, so a walk that is going fine never pays for it.
+  if sc.walk_samples >= WALK_JAM_MIN_SAMPLES &&
+     ctx.now - sc.walk_aimed_at >= WALK_AIM_GRACE_NS &&
+     !walk_dest_armed(ctx.session, sc.wp) {
+    return .Disarmed
+  }
+  if ctx.now - sc.progress_at >= STUCK_NS {
+    return .Adrift
+  }
+  return .Moving
+}
+
+// Which way to step around an obstacle. The collision oracle already knows where the props are, so ASK
+// it rather than alternating blindly - a wrong guess costs a whole rung, and the box we are pressed
+// into is usually blocking one side and not the other.
+//
+// Falls back to alternating when the oracle has no opinion (both sides clear, both blocked, world
+// unresolved) or when it is not trusted on this map - `reach off` is the user saying these props do not
+// really block, and a side chosen from readings they have disowned is worse than a coin flip.
+walk_step_side :: proc(ctx: ^Behaviour_Context, ppos: [3]f32, dest: [3]f32) -> bool {
+  s := ctx.session
+  flip := s.hunt_side_flip
+  s.hunt_side_flip = !s.hunt_side_flip // alternate regardless, so the fallback never repeats a side
+  if !setting_on(ctx, .Reach_Gate) {
+    return flip
+  }
+  world, _, _, ok := tc_resolve_anchors(s)
+  if !ok || world == 0 {
+    return flip
+  }
+  left_clear := cand_reachable(s, world, ppos, hunt_sidestep_point(s, ppos, dest, true))
+  right_clear := cand_reachable(s, world, ppos, hunt_sidestep_point(s, ppos, dest, false))
+  if left_clear == right_clear {
+    return flip
+  }
+  return left_clear
+}
+
+// The two clocks, as arithmetic. There is no headless way to watch a character fail to walk into a
+// rock, so what can be proved is the thing that decides: given a sequence of positions and times, which
+// verdict comes out and how soon.
+//
+// THE FALSE-POSITIVE CASES ARE THE POINT. A detector that fires is easy; one that fires only when it
+// should is the whole job, and every guard below exists because without it the watch would call a stall
+// on a character that was walking perfectly well.
+walk_watch_selftest :: proc() {
+  fmt.println("  --- the walk-stall watch ---")
+  fails := 0
+
+  // A session with the move fields unpinned, so walk_dest_armed is inert and the clocks are what is
+  // under test. (An armed read needs a live client; the .Disarmed path is exercised in game.)
+  session := Session{}
+  ctx := Behaviour_Context {
+    session = &session,
+  }
+  jam_called_at := i64(0) // what the wall case actually cost, for the PASS line
+  tick :: proc(ctx: ^Behaviour_Context, sc: ^Step_Scratch, x: f32, elapsed_ms: i64) -> Walk_Progress {
+    ctx.now += elapsed_ms * 1_000_000
+    return walk_watch_poll(ctx, sc, {x, 0, 0})
+  }
+
+  // Walking normally: 100 units away, closing at a steady 12 u/s, sampled every 20ms. Nothing here may
+  // ever return anything but Moving - if it can, the watch is unusable at any setting.
+  {
+    sc := Step_Scratch{}
+    ctx.now = 0
+    walk_watch_arm(&ctx, &sc, {0, 0, 0}, {100, 0, 0})
+    x: f32 = 0
+    for _ in 0 ..< 250 {
+      x += 0.24 // 12 u/s at 20ms
+      if got := tick(&ctx, &sc, x, 20); got != .Moving {
+        fmt.eprintfln("  FAIL: a steady walk read as %v at %.1f units in", got, x)
+        fails += 1
+        break
+      }
+    }
+  }
+
+  // Pressed into a rock: the position never changes. Called JAMMED, and called quickly - well inside
+  // the plateau, which is the entire reason this exists.
+  {
+    sc := Step_Scratch{}
+    ctx.now = 0
+    walk_watch_arm(&ctx, &sc, {0, 0, 0}, {100, 0, 0})
+    verdict := Walk_Progress.Moving
+    at := i64(0)
+    for _ in 0 ..< 200 {
+      verdict = tick(&ctx, &sc, 0, 20)
+      if verdict != .Moving {
+        at = ctx.now
+        break
+      }
+    }
+    jam_called_at = at
+    if verdict != .Jammed {
+      fmt.eprintfln("  FAIL: a character that never moved read as %v, wanted Jammed", verdict)
+      fails += 1
+    } else if at > WALK_JAM_NS + WALK_AIM_GRACE_NS + 100_000_000 {
+      fmt.eprintfln("  FAIL: the jam took %.2fs to call - the point of it is that it is fast", f64(at) / 1e9)
+      fails += 1
+    } else if at < WALK_JAM_NS {
+      fmt.eprintfln("  FAIL: the jam was called at %.2fs, before its own window - the guards are not holding", f64(at) / 1e9)
+      fails += 1
+    }
+  }
+
+  // Sliding along the rock: moving at a good pace, closing on nothing. NOT a jam - it is the ambiguous
+  // case, and it keeps the full plateau it always had.
+  {
+    sc := Step_Scratch{}
+    ctx.now = 0
+    walk_watch_arm(&ctx, &sc, {0, 0, 0}, {100, 0, 0})
+    verdict := Walk_Progress.Moving
+    at := i64(0)
+    for i in 0 ..< 300 {
+      // Sideways: the destination is on the x axis, so travelling in z closes nothing. Fed as x=0 with
+      // the reference moved instead would be cheating; this moves for real, off the line.
+      sc.walk_motion_ref = {0, 0, 0}
+      ctx.now += 20 * 1_000_000
+      verdict = walk_watch_poll(&ctx, &sc, {0, 0, f32(i) * 0.24})
+      if verdict != .Moving {
+        at = ctx.now
+        break
+      }
+    }
+    if verdict != .Adrift {
+      fmt.eprintfln("  FAIL: a character sliding sideways read as %v, wanted Adrift", verdict)
+      fails += 1
+    } else if at < STUCK_NS {
+      fmt.eprintfln("  FAIL: the plateau was called at %.2fs, earlier than STUCK_NS - the ambiguous case must not be rushed", f64(at) / 1e9)
+      fails += 1
+    }
+  }
+
+  // THE GUARDS, one at a time.
+  //
+  // A leg that was not being polled has not been observed: 40 polls' worth of wall time in 3 polls is a
+  // suspended step coming back, not a stall. (act_patrol_poll catches the long version of this with
+  // PATROL_RESUME_GAP_NS; the sample floor is what covers the rest.)
+  {
+    sc := Step_Scratch{}
+    ctx.now = 0
+    walk_watch_arm(&ctx, &sc, {0, 0, 0}, {100, 0, 0})
+    verdict := Walk_Progress.Moving
+    for _ in 0 ..< 3 {
+      verdict = tick(&ctx, &sc, 0, 400)
+    }
+    if verdict != .Moving {
+      fmt.eprintfln("  FAIL: three sparse polls read as %v - a step that was not running must not be judged", verdict)
+      fails += 1
+    }
+  }
+  // A SUSPENDED STEP COMING BACK. Half a window's worth of not moving, then a second of somebody else
+  // having control, then a few more polls: the interruption is not evidence, so the count and the clock
+  // both start again and nothing may be called. Without this every verb that walks would spend a
+  // recovery rung - or drop a monster - on its first poll after each interruption.
+  {
+    sc := Step_Scratch{}
+    ctx.now = 0
+    walk_watch_arm(&ctx, &sc, {0, 0, 0}, {100, 0, 0})
+    for _ in 0 ..< 30 {
+      tick(&ctx, &sc, 0, 20)
+    }
+    verdict := tick(&ctx, &sc, 0, 1000) // a full second under somebody else's control
+    for _ in 0 ..< 5 {
+      verdict = tick(&ctx, &sc, 0, 20)
+    }
+    if verdict != .Moving {
+      fmt.eprintfln("  FAIL: a step resumed after a suspension read as %v on its first polls back", verdict)
+      fails += 1
+    }
+  }
+  // Turning in place: a fresh destination is not walked on the tick it is written, so the grace has to
+  // hold even at a full stop.
+  {
+    sc := Step_Scratch{}
+    ctx.now = 0
+    walk_watch_arm(&ctx, &sc, {0, 0, 0}, {100, 0, 0})
+    verdict := Walk_Progress.Moving
+    for ctx.now < WALK_AIM_GRACE_NS {
+      verdict = tick(&ctx, &sc, 0, 20)
+    }
+    if verdict != .Moving {
+      fmt.eprintfln("  FAIL: standing still inside the aim grace read as %v", verdict)
+      fails += 1
+    }
+  }
+  // A crawl is still movement. Half of WALK_MOTION_EPS every poll is nothing like walking speed, and it
+  // must still never be a jam - being shoved along a wall by a mob body looks like this.
+  {
+    sc := Step_Scratch{}
+    ctx.now = 0
+    walk_watch_arm(&ctx, &sc, {0, 0, 0}, {100, 0, 0})
+    x: f32 = 0
+    verdict := Walk_Progress.Moving
+    for _ in 0 ..< 100 {
+      x += WALK_MOTION_EPS
+      verdict = tick(&ctx, &sc, x, 20)
+      if verdict == .Jammed {
+        fmt.eprintfln("  FAIL: a crawl of %.2f units per poll read as a jam", WALK_MOTION_EPS)
+        fails += 1
+        break
+      }
+    }
+  }
+  // Re-aiming does NOT re-arm the motion clock. A client that keeps taking a destination and not
+  // walking it would otherwise be nudged forever and never judged - the loop that makes a watchdog look
+  // like it is working while it does nothing.
+  {
+    sc := Step_Scratch{}
+    ctx.now = 0
+    walk_watch_arm(&ctx, &sc, {0, 0, 0}, {100, 0, 0})
+    verdict := Walk_Progress.Moving
+    for _ in 0 ..< 200 {
+      verdict = tick(&ctx, &sc, 0, 20)
+      if verdict != .Moving {
+        break
+      }
+      walk_watch_reaim(&ctx, &sc, {0, 0, 0}) // pretend a .Disarmed fix on every single poll
+    }
+    if verdict != .Jammed {
+      fmt.eprintfln("  FAIL: a destination re-issued forever read as %v, wanted Jammed", verdict)
+      fails += 1
+    }
+  }
+
+  if fails == 0 {
+    fmt.printfln(
+      "  PASS: a steady walk is never flagged, a wall is JAMMED in %.2fs (the plateau alone took %.2fs), sliding sideways is ADRIFT on the full plateau, and neither sparse polls, a resumed step, the turn-in-place grace, a crawl, nor re-aiming forever can fake either verdict",
+      f64(jam_called_at) / 1e9,
+      f64(STUCK_NS) / 1e9,
+    )
+  }
+}
+
 // --- walking in, and holding on ------------------------------------------------------------------
 
 @(private = "file")
@@ -2109,9 +2557,7 @@ script_approach_hop :: proc(ctx: ^Behaviour_Context, step: ^Script_Step, ppos, t
     return false // fence-gated, or the move fields are unpinned
   }
   remote_send_snapshot(s) // broadcast, so other clients see a walk and not a teleport
-  step.scratch.wp = wp
-  step.scratch.best = engine.dist_horizontal(ppos, wp)
-  step.scratch.progress_at = ctx.now
+  walk_watch_arm(ctx, &step.scratch, ppos, wp)
   return true
 }
 
@@ -2124,6 +2570,7 @@ approach_poll :: proc(ctx: ^Behaviour_Context, step: ^Script_Step, opts: Approac
   if !aok {
     return .Running // transient read failure; the walk continues client-side meanwhile
   }
+  walk_motion_tick(&step.scratch, ppos, ctx.now) // once per poll, before anything decides anything
   // Still a live, selectable mob? Someone else may have killed it, or it despawned mid-walk.
   if !obj_is_selectable(s, obj, run.cand_names[:]) {
     run.pick.set = false
@@ -2167,9 +2614,7 @@ approach_poll :: proc(ctx: ^Behaviour_Context, step: ^Script_Step, opts: Approac
     wp := hunt_sidestep_point(s, ppos, tpos, s.hunt_side_flip)
     if write_dest_pos(s, ppos, wp) {
       remote_send_snapshot(s)
-      step.scratch.wp = wp
-      step.scratch.best = engine.dist_horizontal(ppos, wp)
-      step.scratch.progress_at = ctx.now
+      walk_watch_arm(ctx, &step.scratch, ppos, wp)
     }
     return .Running
   }
@@ -2184,7 +2629,12 @@ approach_poll :: proc(ctx: ^Behaviour_Context, step: ^Script_Step, opts: Approac
       step.scratch.fails = 0
       return .Running
     }
-    if ctx.now - step.scratch.progress_at < STUCK_NS {
+    // Two ways to be blocked and one branch for both: the hop stopped closing (the plateau this has
+    // always used), or the character is covering no ground at all, which is the same jam arriving a
+    // good deal sooner. The motion clock gets a longer window here than a route leg gives it - the
+    // answer to a stalled approach may be to DROP the mob, and that is worth more evidence than a
+    // side-step is.
+    if ctx.now - step.scratch.progress_at < STUCK_NS && !walk_jammed(&step.scratch, ctx.now, APPROACH_JAM_NS) {
       return .Running // still walking
     }
     if !sidestep {
@@ -2201,9 +2651,7 @@ approach_poll :: proc(ctx: ^Behaviour_Context, step: ^Script_Step, opts: Approac
       return .Failed
     }
     remote_send_snapshot(s)
-    step.scratch.wp = wp
-    step.scratch.best = engine.dist_horizontal(ppos, wp)
-    step.scratch.progress_at = ctx.now
+    walk_watch_arm(ctx, &step.scratch, ppos, wp)
     return .Running
   }
 
@@ -2733,6 +3181,15 @@ PARAMS_PATROL := [?]Param_Spec {
     name = "route", kind = .Str, optional = true, title = "Route",
     help = "Name of a saved waypoint set to walk. Leave empty to use the behaviour's own route.",
   },
+  {
+    name = "rejoin", kind = .Num, optional = true, def = 0, unit = "bool", title = "Rejoin where I am",
+    help = "On: after a fight, carry on from the stop that is NEAREST rather than walking back to the one that " +
+    "was owed. For a farm loop that walk back is the most obstacle-prone thing the route does - the fight " +
+    "usually carried you past the stop, or around the prop the return line runs through - and the stops are " +
+    "there to sweep ground, not to be visited in order. Only ever looks FORWARD, and only a few stops ahead, so " +
+    "a route is never rewound and a long chase cannot skip most of a lap. Leave it off for a route whose order " +
+    "means something - a dungeon path, anything with sections.",
+  },
 }
 
 @(rodata)
@@ -2758,18 +3215,40 @@ PATROL_PHASE_DWELL :: 1
 //
 // RUNG 1 IS A NUDGE AND A JUMP - re-issue the destination (the client does sometimes just need telling
 // again) and jump, which clears the step, ledge or body that causes most of these and costs nothing
-// when it does not. The rest are sidesteps, flipping side each time so a dead end is eventually tried
-// from the other direction; they reuse hunt_sidestep_point, which `kill` has been proving for months.
+// when it does not. The rest are sidesteps, alternating side so a dead end is eventually tried from the
+// other direction - or, when the collision oracle is trusted here, the side it says is open (see
+// walk_step_side). They reuse hunt_sidestep_point, which `kill` has been proving for months.
 //
-// One ladder is ~4 x STUCK_NS, i.e. about ten seconds, and a stop gets PATROL_ATTEMPTS_MAX of them. So
-// roughly half a minute of genuinely trying before the route is declared blocked - which is what makes
-// stopping the behaviour a reasonable answer rather than a hair trigger.
-PATROL_RECOVER_MAX :: 4
+// THE RUNG COUNT WENT UP AND THE LADDER GOT FASTER, which is not a contradiction. A jam is now called in
+// about 0.7s instead of 2.5s (see the walk-stall watch), so a rung against an obstacle you are pressed
+// into costs a third of what it used to - and the useful thing to do with that is try more directions,
+// not give up sooner. What bounds the ladder is therefore wall time rather than the rung count: six
+// rungs, or PATROL_STALL_BUDGET_NS of continuous unproductive recovery, whichever comes first. On the
+// ambiguous stall (moving, not closing) the rungs still cost the full 2.5s each and the budget is what
+// ends them, so the total time spent before a stop is declared unreachable is what it always was.
+//
+// The budget clock is reset by ground made TOWARD THE STOP, not by any movement - a recovery that
+// worked buys its rungs back, one that only shuffled sideways does not.
+PATROL_RECOVER_MAX :: 6
+PATROL_STALL_BUDGET_NS :: i64(12_000_000_000)
 PATROL_ATTEMPTS_MAX :: 3
 
-// A gap between polls longer than this means the leg was not running - a higher rule had control, or
-// the machine was paused. The tick is ~20ms, so anything approaching half a second is a suspension.
-PATROL_RESUME_GAP_NS :: i64(400_000_000)
+// Ground made toward the stop that counts as "the recovery worked" and re-arms the ladder. One
+// side-step's worth: less than that is the jitter of being shoved around an obstacle, more than that is
+// a different part of the leg, and being stuck twice in different places is two stalls and not one.
+PATROL_RECOVERED_DIST :: HUNT_SIDESTEP_DIST
+
+// A gap between polls longer than this means the leg was not running. THE SAME FACT the motion clock
+// keys off, and deliberately the same number: a route leg answers it with a re-aim and a re-baselined
+// ladder, and the watch answers it by starting its observation again, but there is only one question
+// being asked and two names for one threshold would eventually drift into two answers.
+PATROL_RESUME_GAP_NS :: WALK_OBSERVE_GAP_NS
+
+// The `rejoin` mode's two bounds (see waypoint_route_rejoin, which is where the reasoning lives). Five
+// stops is a long chase and no more; the gain is one side-step's worth, the same figure the ladder uses
+// for "that was real ground and not being shoved about".
+PATROL_REJOIN_LOOKAHEAD :: 5
+PATROL_REJOIN_GAIN :: HUNT_SIDESTEP_DIST
 
 act_patrol_start :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> Step_Status {
   s := ctx.session
@@ -2814,11 +3293,15 @@ act_patrol_start :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> Step_St
     run.route_stop = 0
   }
 
-  stop := run.route_set.waypoints[run.route_stop]
   ppos, pok := read_player_pos(s)
   if !pok {
     return .Failed
   }
+  // Asked BEFORE the stop is read, because it may well be a different stop - a leg starting after a
+  // fight that ended somewhere down the loop is exactly the case this mode is for.
+  patrol_rejoin(ctx, step, ppos)
+
+  stop := run.route_set.waypoints[run.route_stop]
   // Y comes from the player: the walk is horizontal and the client owns the ground height. Same rule
   // walk_to follows, and the reason a route does not store Y at all.
   step.scratch.leg_dest = {stop.position[0], ppos[1], stop.position[1]}
@@ -2826,6 +3309,8 @@ act_patrol_start :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> Step_St
   step.scratch.fails = 0
   step.scratch.polled_at = ctx.now
   step.scratch.dwell_ns = script_secs_ns(f64(stop.dwell))
+  step.scratch.leg_best = engine.dist_horizontal(ppos, step.scratch.leg_dest)
+  step.scratch.walk_stall_since = 0
   if !patrol_aim(ctx, step, ppos) {
     return .Failed
   }
@@ -2839,6 +3324,45 @@ act_patrol_start :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> Step_St
   return .Running
 }
 
+// Move the cursor to the nearest stop ahead of it, when this patrol was told to rejoin rather than walk
+// back. Returns true when the cursor moved, in which case the leg's destination and dwell have been
+// re-derived from the new stop and the ladder starts clean - it is a different leg on a different line,
+// and the rungs the old one spent were about an obstacle we may no longer be anywhere near.
+@(private = "file")
+patrol_rejoin :: proc(ctx: ^Behaviour_Context, step: ^Script_Step, ppos: [3]f32) -> bool {
+  run := &ctx.session.script
+  if step.action.nums[0] == 0 || run.route_done || len(run.route_set.waypoints) == 0 {
+    return false
+  }
+  stop, pass := waypoint_route_rejoin(
+    run.route_set,
+    run.route_stop,
+    run.route_pass,
+    {ppos[0], ppos[2]},
+    PATROL_REJOIN_LOOKAHEAD,
+    PATROL_REJOIN_GAIN,
+  )
+  if stop == run.route_stop {
+    return false
+  }
+  script_trace(
+    ctx.session,
+    step.id,
+    .Note,
+    "patrol: rejoining at stop %d '%s' - nearer from here than the %d we were owed",
+    stop + 1,
+    waypoint_label(run.route_set, stop),
+    run.route_stop + 1,
+  )
+  run.route_stop, run.route_pass = stop, pass
+  run.route_attempts = 0
+  point := run.route_set.waypoints[stop]
+  step.scratch.leg_dest = {point.position[0], ppos[1], point.position[1]}
+  step.scratch.dwell_ns = script_secs_ns(f64(point.dwell))
+  step.scratch.fails = 0
+  return true
+}
+
 // Aim the character at the leg's destination and re-arm the progress watchdog. THE ONE PLACE a patrol
 // leg issues a destination, which is what stops the watchdog being left measuring against a point
 // nothing is walking to - the bug shape that makes a stall detector either fire constantly or never.
@@ -2848,9 +3372,7 @@ patrol_aim :: proc(ctx: ^Behaviour_Context, step: ^Script_Step, ppos: [3]f32) ->
     return false // refused (an avoid(!) fence zone) or the player could not be resolved
   }
   remote_send_snapshot(ctx.session)
-  step.scratch.wp = step.scratch.leg_dest
-  step.scratch.best = engine.dist_horizontal(ppos, step.scratch.leg_dest)
-  step.scratch.progress_at = ctx.now
+  walk_watch_arm(ctx, &step.scratch, ppos, step.scratch.leg_dest)
   return true
 }
 
@@ -2894,12 +3416,33 @@ act_patrol_poll :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> Step_Sta
   gap := step.scratch.polled_at != 0 && ctx.now - step.scratch.polled_at > PATROL_RESUME_GAP_NS
   step.scratch.polled_at = ctx.now
   if gap {
+    // THE RETURN TO THE ROUTE, which is where a route behaviour spends most of its time being stuck:
+    // the fight is over, we are somewhere off the line, and the way back to the owed stop is the walk
+    // that runs into things. `rejoin` answers that by not making the walk at all where the loop allows
+    // it - and where it does not, the re-aim below is still the honest thing to do.
+    patrol_rejoin(ctx, step, ppos)
+    // The fight moved us, so the ladder's history is about a line we are no longer on. Re-baseline what
+    // counts as progress from HERE rather than carrying a leg_best measured before the detour - without
+    // this the first stall after a kill would find the leg apparently no closer than it ever was and
+    // never buy its rungs back.
+    step.scratch.leg_best = engine.dist_horizontal(ppos, step.scratch.leg_dest)
+    step.scratch.walk_stall_since = 0
     patrol_aim(ctx, step, ppos)
     return .Running
   }
 
-  if engine.dist_horizontal(ppos, step.scratch.leg_dest) <= SWEEP_ARRIVE {
+  d_leg := engine.dist_horizontal(ppos, step.scratch.leg_dest)
+  if d_leg <= SWEEP_ARRIVE {
     return patrol_arrived(ctx, step)
+  }
+  // Ground made toward the STOP - not toward whatever side-step point is being walked - is the only
+  // evidence a recovery worked, so it is what re-arms the ladder. A leg that jams by a rock, steps
+  // around it and jams again thirty units later is two stalls with two full ladders, which is what a
+  // person would say happened.
+  if d_leg < step.scratch.leg_best - PATROL_RECOVERED_DIST {
+    step.scratch.leg_best = d_leg
+    step.scratch.fails = 0
+    step.scratch.walk_stall_since = 0
   }
   // Reached a SIDESTEP waypoint without reaching the stop: aim at the stop again from the new angle.
   // That is what a sidestep buys - a different line, not a different destination.
@@ -2908,43 +3451,55 @@ act_patrol_poll :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> Step_Sta
     return .Running
   }
 
-  // Progress watchdog, against whatever point is currently being walked to.
   d := engine.dist_horizontal(ppos, step.scratch.wp)
-  if d < step.scratch.best - PROGRESS_EPS {
-    step.scratch.best = d
-    step.scratch.progress_at = ctx.now
+  progress := walk_watch_poll(ctx, &step.scratch, ppos)
+  switch progress {
+  case .Moving:
     return .Running
-  }
-  if ctx.now - step.scratch.progress_at < STUCK_NS {
-    return .Running // still walking
+  case .Disarmed:
+    // Something took the mover off our destination - most often an attack pointing m_idDest at a mob.
+    // Not an obstacle, so it costs no rung: state the destination again and carry on. If the client
+    // still will not walk it, the motion clock is untouched and calls this JAMMED a moment later.
+    walk_watch_reaim(ctx, &step.scratch, ppos)
+    return .Running
+  case .Jammed, .Adrift:
+  // the ladder below
   }
 
   // STALLED. Post the signal on every stall, not only the ones we give up on: `WHEN walk got stuck DO
   // ...` is a rule somebody may have written, and it should see the first one.
   behaviour_raise(s, .Stuck, Behaviour_Signal{at = ctx.now, num = f64(d)})
+  if step.scratch.walk_stall_since == 0 {
+    step.scratch.walk_stall_since = ctx.now
+  }
   step.scratch.fails += 1
-  if step.scratch.fails > PATROL_RECOVER_MAX {
+  if step.scratch.fails > PATROL_RECOVER_MAX || ctx.now - step.scratch.walk_stall_since >= PATROL_STALL_BUDGET_NS {
     return patrol_leg_failed(ctx, step)
   }
   if step.scratch.fails == 1 {
     patrol_aim(ctx, step, ppos)
     act_jump_start(ctx, step)
-    script_trace(s, step.id, .Note, "patrol: stalled short of stop %d - nudge and jump", run.route_stop + 1)
+    script_trace(s, step.id, .Note, "patrol: %s short of stop %d - nudge and jump", walk_stall_reason(progress), run.route_stop + 1)
     return .Running
   }
-  // Flip on every attempt rather than every HUNT_SIDESTEP_FLIP: a route leg gets four tries total,
-  // where a hunt has as many as the fight lasts, so alternating immediately is what actually samples
-  // both sides of an obstacle inside the budget.
-  s.hunt_side_flip = step.scratch.fails % 2 == 0
-  wp := hunt_sidestep_point(s, ppos, step.scratch.leg_dest, s.hunt_side_flip)
+  left := walk_step_side(ctx, ppos, step.scratch.leg_dest)
+  wp := hunt_sidestep_point(s, ppos, step.scratch.leg_dest, left)
   if !write_dest_pos(s, ppos, wp) {
     return patrol_leg_failed(ctx, step)
   }
   remote_send_snapshot(s)
-  step.scratch.wp = wp
-  step.scratch.best = engine.dist_horizontal(ppos, wp)
-  step.scratch.progress_at = ctx.now
-  script_trace(s, step.id, .Note, "patrol: stepping around toward stop %d (%s)", run.route_stop + 1, s.hunt_side_flip ? "left" : "right")
+  walk_watch_arm(ctx, &step.scratch, ppos, wp)
+  script_trace(
+    s,
+    step.id,
+    .Note,
+    "patrol: %s - stepping %s around toward stop %d (try %d of %d)",
+    walk_stall_reason(progress),
+    left ? "left" : "right",
+    run.route_stop + 1,
+    step.scratch.fails,
+    PATROL_RECOVER_MAX,
+  )
   return .Running
 }
 
@@ -3631,6 +4186,12 @@ PULL_MEMORY_NS :: i64(3_000_000_000)
 // pull short is what keeps the pile together, so this is a leash as much as it is a preference.
 PULL_WALK_PER_CATCH :: f64(10)
 
+// Units of room the pile must still have after walking to a pull. Not a knob: it exists to absorb the
+// couple of units a remote monster's position is interpolated by plus the fact that it trails you into
+// the cast rather than standing on you, and a number the user has to tune is a number that will be
+// wrong on someone's map. Ten units against a 120-unit circle is under a tenth of the budget.
+PULL_HOLD_MARGIN :: f32(10)
+
 @(private = "file")
 pull_radius :: proc(step: ^Script_Step) -> f32 {
   return step.action.nums[0] > 0 ? f32(step.action.nums[0]) : 6
@@ -3679,11 +4240,13 @@ pull_best :: proc(
   zones: []Aoe_Zone,
   radius: f32,
   now: i64,
+  hold: []Hold_Constraint = nil,
 ) -> (
   idx: int,
   catches: int,
   covered: int,
   attackers: int,
+  unreachable: int,
 ) {
   idx, catches = -1, 0
   best_score := f64(-1e30)
@@ -3694,6 +4257,21 @@ pull_best :: proc(
     if c.aggro {
       attackers += 1
       continue
+    }
+    // WOULD GOING THERE COST US THE PILE WE ALREADY HAVE? Casting means walking to this monster, and
+    // every monster already chasing us walks there too - so the cast spot has to be inside the region
+    // they can all still be held in (leash.odin). This is the one gate that makes "collect until there
+    // is nothing left" terminate on the geometry instead of on running out of map: when everything
+    // remaining is out of reach, the verb fails, and a rule list reads that as "the collecting is done".
+    //
+    // FAILS OPEN by construction. <hold> is empty until the tracker has measured anchors, and
+    // hold_worst over an empty set is -inf, so an unconfigured or cold session pulls exactly as it did
+    // before. A guess never stops the character from farming.
+    if len(hold) > 0 {
+      if excess, _ := hold_worst(hold, c.pos); excess > -PULL_HOLD_MARGIN {
+        unreachable += 1
+        continue
+      }
     }
     // Cast at this clump recently? The server has not told us it is angry yet - see PULL_MEMORY_NS.
     //
@@ -3770,7 +4348,7 @@ pull_best_selftest :: proc() {
   TRIO_NEAR :: 1
 
   cands := field
-  idx, catches, _, _ := pull_best(cands[:], nil, nil, RADIUS, now)
+  idx, catches, _, _, _ := pull_best(cands[:], nil, nil, RADIUS, now)
   check(&fails, "the densest group is not the one picked", idx, TRIO_NEAR)
   check(&fails, "the splash catch count is wrong", catches, 3)
 
@@ -3785,7 +4363,7 @@ pull_best_selftest :: proc() {
     {obj = 0x111, pos = {3, 0, 0}, d = 3, aggro = true},
     {obj = 0x112, pos = {2, 0, 1}, d = 2.236, aggro = true},
   }
-  idxA, catchesA, _, attackersA := pull_best(all_angry[:], nil, nil, RADIUS, now)
+  idxA, catchesA, _, attackersA, _ := pull_best(all_angry[:], nil, nil, RADIUS, now)
   check(&fails, "an angry monster was picked as a pull target", idxA, -1)
   check(&fails, "a refused field still reported a catch count", catchesA, 0)
   check(&fails, "the attacker tally is wrong", attackersA, 3)
@@ -3803,7 +4381,7 @@ pull_best_selftest :: proc() {
     {obj = 0x123, pos = {10, 0, 1}, d = 10.05, aggro = true},
     {obj = 0x124, pos = {12, 0, 0}, d = 12, aggro = true},
   }
-  idx2, catches2, _, attackers := pull_best(pile[:], nil, nil, RADIUS, now)
+  idx2, catches2, _, attackers, _ := pull_best(pile[:], nil, nil, RADIUS, now)
   check(&fails, "a straggler in an already-pulled pile outscored a free monster", idx2, 0)
   check(&fails, "angry neighbours were counted as catchable", catches2, 1)
   check(&fails, "the attacker tally is wrong with a mixed field", attackers, 3)
@@ -3812,13 +4390,13 @@ pull_best_selftest :: proc() {
   // The zone is recorded at the TARGET, so one radius already means "inside the splash that went off".
   cands = field
   zones := [?]Aoe_Zone{{pos = {10, 0, 0}, t = now}}
-  idx3, _, covered, _ := pull_best(cands[:], nil, zones[:], RADIUS, now)
+  idx3, _, covered, _, _ := pull_best(cands[:], nil, zones[:], RADIUS, now)
   check(&fails, "a clump that was just pulled got pulled again", idx3, LONE)
   check(&fails, "the just-pulled tally is wrong", covered, 3)
 
   // ...and only until it expires, or the character would refuse to re-pull ground it worked minutes ago.
   stale := [?]Aoe_Zone{{pos = {10, 0, 0}, t = now - 2 * PULL_MEMORY_NS}}
-  idx4, _, covered4, _ := pull_best(cands[:], nil, stale[:], RADIUS, now)
+  idx4, _, covered4, _, _ := pull_best(cands[:], nil, stale[:], RADIUS, now)
   check(&fails, "an expired pull was still blocking the ground", idx4, TRIO_NEAR)
   check(&fails, "an expired pull was counted as covering", covered4, 0)
 
@@ -3826,7 +4404,7 @@ pull_best_selftest :: proc() {
   // flag, so if it were ignored the verb would walk at monsters the picker had already refused.
   cands = field
   skipped := [?]bool{false, true, true, true}
-  idx5, _, _, _ := pull_best(cands[:], skipped[:], nil, RADIUS, now)
+  idx5, _, _, _, _ := pull_best(cands[:], skipped[:], nil, RADIUS, now)
   check(&fails, "a candidate the picker refused was pulled anyway", idx5, LONE)
 
   // WALKING COSTS. A pair at your feet beats a trio across the field: every step away drags the pile
@@ -3838,12 +4416,36 @@ pull_best_selftest :: proc() {
     {obj = 0x203, pos = {42, 0, 0}, d = 42},
     {obj = 0x204, pos = {40, 0, 2}, d = 40.05},
   }
-  idx6, catches6, _, _ := pull_best(far[:], nil, nil, RADIUS, now)
+  idx6, catches6, _, _, _ := pull_best(far[:], nil, nil, RADIUS, now)
   check(&fails, "it trekked across the field for one extra monster", idx6, 0)
   check(&fails, "the near pair's catch count is wrong", catches6, 2)
 
+  // THE PILE COMES FIRST. Once monsters are chasing us, walking to the next clump drags them with us -
+  // so a clump outside the region they can all still be held in is not a pull, it is a trade. The gate
+  // has to bite when it should, stay silent when the tracker knows nothing, and be the thing that ENDS
+  // the collecting (idx < 0) rather than quietly picking something closer.
+  {
+    // One monster already on us, tagged at the origin: the pile can be held anywhere within 120 of it.
+    hold := []Hold_Constraint{{obj = 99, center = {0, 0, 0}, radius = LEASH_RETURN_TO_BEGIN, kind = .Engage, exact = true}}
+    near_and_far := []TC_Cand {
+      {obj = 1, d = 200, pos = {0, 0, 200}}, // outside: fetching it would drag the pile 200 out
+      {obj = 2, d = 40, pos = {0, 0, 40}},   // inside, and worth less on distance alone
+    }
+    idx7, _, _, _, unreachable7 := pull_best(near_and_far[:], nil, nil, RADIUS, now, hold)
+    check(&fails, "a clump outside the hold region was pulled anyway", idx7, 1)
+    check(&fails, "the out-of-region clump was not counted as such", unreachable7, 1)
+    // Everything out of region => nothing to pull, which is how the rule list learns to stop collecting.
+    only_far := []TC_Cand{{obj = 1, d = 200, pos = {0, 0, 200}}}
+    idx8, _, _, _, _ := pull_best(only_far[:], nil, nil, RADIUS, now, hold)
+    check(&fails, "collecting did not end when every clump left would cost the pile", idx8, -1)
+    // ...and with no measured anchors the gate is silent, so a cold session pulls as it always did.
+    idx9, _, _, _, unreachable9 := pull_best(only_far[:], nil, nil, RADIUS, now, nil)
+    check(&fails, "an empty hold set refused a pull; the gate must fail open", idx9, 0)
+    check(&fails, "an empty hold set counted a refusal", unreachable9, 0)
+  }
+
   if fails == 0 {
-    fmt.println("  PASS: the densest idle group wins, angry monsters are neither picked nor counted, a just-pulled clump is skipped until it expires, the picker's refusals are honoured, and a near pair beats a far trio")
+    fmt.println("  PASS: the densest idle group wins, angry monsters are neither picked nor counted, a just-pulled clump is skipped until it expires, the picker's refusals are honoured, a near pair beats a far trio, and a clump that would cost the pile is refused - with no anchors, never")
   }
 }
 
@@ -3862,18 +4464,23 @@ pull_pick :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> bool {
   for i in 0 ..< len(run.cands) {
     skipped[i] = tc_cand_skip(s, pick_context, run.cands[:], i, nil)
   }
-  idx, catches, covered, attackers := pull_best(run.cands[:], skipped, s.aoe_zones[:], pull_radius(step), ctx.now)
+  // The region the pile can still be held in, from MEASURED anchors only (see hold_constraints_engaged).
+  hold := hold_constraints_engaged(s.leash, run.cands[:])
+  idx, catches, covered, attackers, unreachable := pull_best(run.cands[:], skipped, s.aoe_zones[:], pull_radius(step), ctx.now, hold)
   if idx < 0 {
-    // WHY there was nothing, in one sentence. The picker's own reasons plus the two this verb adds -
+    // WHY there was nothing, in one sentence. The picker's own reasons plus the three this verb adds -
     // without them "it stopped collecting" has no evidence behind it, and the user runs this, not me.
     census := tc_skip_census(s, pick_context, run.cands[:], nil)
     why := tc_skip_census_text(census)
     script_trace(
       s, step.id, .Note,
-      "pull: %d candidates, none worth pulling (%d already on me, %d just pulled%s%s)",
-      len(run.cands), attackers, covered, why != "" ? ", " : "", why,
+      "pull: %d candidates, none worth pulling (%d already on me, %d just pulled, %d too far to reach without losing the pile%s%s)",
+      len(run.cands), attackers, covered, unreachable, why != "" ? ", " : "", why,
     )
     return false
+  }
+  if unreachable > 0 {
+    script_trace(s, step.id, .Note, "pull: skipped %d candidate(s) that would have cost the pile", unreachable)
   }
   c := run.cands[idx]
   run.pick = Script_Pick {
@@ -4230,9 +4837,7 @@ act_walk_common :: proc(ctx: ^Behaviour_Context, step: ^Script_Step, block: stri
     return .Failed // refused (an avoid(!) fence zone) or the player couldn't be resolved
   }
   remote_send_snapshot(ctx.session) // so other clients see a walk, not a teleport
-  step.scratch.wp = dest
-  step.scratch.best = engine.dist_horizontal(ppos, dest)
-  step.scratch.progress_at = ctx.now
+  walk_watch_arm(ctx, &step.scratch, ppos, dest)
   return .Running
 }
 
@@ -4245,27 +4850,38 @@ act_walk_poll :: proc(ctx: ^Behaviour_Context, step: ^Script_Step) -> Step_Statu
   if d <= SWEEP_ARRIVE {
     return .Done
   }
-  if d < step.scratch.best - PROGRESS_EPS {
-    step.scratch.best = d
-    step.scratch.progress_at = ctx.now
+  progress := walk_watch_poll(ctx, &step.scratch, ppos)
+  switch progress {
+  case .Moving:
+    return .Running
+  case .Disarmed:
+    walk_watch_reaim(ctx, &step.scratch, ppos) // not an obstacle - the destination was taken off us
+    return .Running
+  case .Jammed, .Adrift:
+  // below
+  }
+  // ONE free rung before failing, the same nudge-and-jump a route leg gets. A walk has no ladder here
+  // because it has nowhere else to try - but re-stating the destination and clearing the step or ledge
+  // under us is what fixes most of these, and at a jam's ~0.7s it is cheaper than the failure was.
+  if step.scratch.walk_nudges == 0 {
+    walk_watch_nudge(ctx, &step.scratch, ppos)
+    act_jump_start(ctx, step)
+    script_trace(ctx.session, step.id, .Note, "walk_to: %s, %.0f units short - nudge and jump", walk_stall_reason(progress), d)
     return .Running
   }
-  if ctx.now - step.scratch.progress_at >= STUCK_NS {
-    // Give up on this leg, and say so as a FAILURE. It used to report Done - "moving on" - which meant
-    // a step sequence `1. walk to the spot  2. press f2` pressed f2 having never arrived, and nothing
-    // downstream could tell the two apart. A failed step aborts its rule and the list re-reads from the
-    // top, which is the right shape: whatever comes after a walk is written on the assumption that the
-    // walk happened.
-    //
-    // `patrol` does NOT come through here. A route leg has somewhere specific to be and a recovery
-    // ladder to get there - see act_patrol_poll, which is where the interesting version of this lives.
-    behaviour_raise(ctx.session, .Stuck, Behaviour_Signal{at = ctx.now, num = f64(d)})
-    fmt.printf("\n[script] walk_to: no progress for %.0fs, %.0f units short - giving up on this leg.\n", f64(STUCK_NS) / 1e9, d)
-    fmt.print("memscan> ")
-    script_trace(ctx.session, step.id, .Warn, "walk_to: no progress for %.0fs, %.0f units short", f64(STUCK_NS) / 1e9, d)
-    return .Failed
-  }
-  return .Running
+  // Give up on this leg, and say so as a FAILURE. It used to report Done - "moving on" - which meant
+  // a step sequence `1. walk to the spot  2. press f2` pressed f2 having never arrived, and nothing
+  // downstream could tell the two apart. A failed step aborts its rule and the list re-reads from the
+  // top, which is the right shape: whatever comes after a walk is written on the assumption that the
+  // walk happened.
+  //
+  // `patrol` does NOT come through here. A route leg has somewhere specific to be and a recovery
+  // ladder to get there - see act_patrol_poll, which is where the interesting version of this lives.
+  behaviour_raise(ctx.session, .Stuck, Behaviour_Signal{at = ctx.now, num = f64(d)})
+  fmt.printf("\n[script] walk_to: %s, %.0f units short - giving up on this leg.\n", walk_stall_reason(progress), d)
+  fmt.print("memscan> ")
+  script_trace(ctx.session, step.id, .Warn, "walk_to: %s, %.0f units short", walk_stall_reason(progress), d)
+  return .Failed
 }
 
 // Halt the walk on ANY exit - arrival, `script stop`, an interrupt, a detach. This is the phase the

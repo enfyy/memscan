@@ -1523,6 +1523,35 @@ STUCK_NS :: i64(2_500_000_000) // ~2.5s of no progress while far -> blocked
 ARRIVE_DIST :: f32(3.0) // within this of the target = arrived / in melee; never flagged
 PROGRESS_EPS :: f32(0.5) // a distance drop >= this counts as making progress
 
+// THE OTHER QUESTION - "is the character moving at all?" - and the reason a wall-jam can be called in
+// under a second without making the plateau above trigger-happy. The two are not the same fact:
+// sliding along a rock closes no distance while moving perfectly well, and pressing into one covers no
+// ground at all. Only the second reads as a bot from the outside, and only the second can be judged
+// quickly, because a walking character covers WALK_MOTION_EPS in a fraction of a second at any speed.
+//
+// The client tells us nothing here. A blocked walk is not reported, flagged or cancelled - the mover
+// keeps pushing into the obstacle for as long as you let it (the "target is blocked" message is the
+// ATTACK path, which is a different check entirely). So this is measured, and the guards against
+// measuring a stall that is not one are: a grace after every destination write, because the character
+// turns before it walks; a minimum run of consecutive samples, because a leg that was not being polled
+// has not been observed; and a read-back of the destination fields before geometry gets the blame
+// (walk_dest_armed - a walk something else cancelled is not an obstacle).
+WALK_MOTION_EPS :: f32(0.75) // ground covered that counts as moving (well under 100ms of walking)
+WALK_JAM_NS :: i64(700_000_000) // that much ground uncovered, destination armed -> jammed
+WALK_JAM_MIN_SAMPLES :: 12 // consecutive not-moving polls before the clock is believed (~240ms)
+WALK_AIM_GRACE_NS :: i64(350_000_000) // after a destination write: turning in place is not a stall
+WALK_REAIM_NS :: i64(200_000_000) // min gap between re-issues of a destination the client dropped
+// Longer than this between two polls of the same walk and the step was not running at all - a higher
+// rule had control, or the machine was paused. Time nobody was watching is not evidence of standing
+// still, so the observation starts again. The tick is ~20ms, so anything near half a second is a
+// suspension rather than a slow frame.
+WALK_OBSERVE_GAP_NS :: i64(400_000_000)
+WALK_DEST_MATCH :: f32(1.0) // m_vDestPos this far from ours is somebody else's destination
+
+// Dropping a target costs more than stepping around one, so `approach` waits longer on the motion
+// clock than a route leg does before acting on it. Still well under the plateau it short-circuits.
+APPROACH_JAM_NS :: i64(1_500_000_000)
+
 // The same idea one level up, for the `approach` block: how long it may fail to GAIN ON THE TARGET
 // before that counts as a chase it is losing. Deliberately longer than STUCK_NS - a mob that turns and
 // walks a few steps costs you ground for a moment without the approach being in any trouble, and a
@@ -1691,9 +1720,11 @@ cli_density :: proc(session: ^Session, args: []string) {
       }
       session.layout.density_max_detour = f32(v)
     case "hue":
-      // Radar display only, no picker effect. Handled inline (own save + message + return) so it does
-      // not also print the cluster-steering status, which it has nothing to do with.
-      on := !session.layout.density_hue_on
+      // Radar display only, no picker effect. It is a COMPAT ALIAS now: the monster-dot tint became an
+      // enum when the leash mode joined it (two modes painting one pixel is not a state the map can
+      // render), and `mobtint` is the command that owns it. Handled inline (own save + message + return)
+      // so it does not also print the cluster-steering status, which it has nothing to do with.
+      on := session.layout.mob_tint != .Density
       if len(args) >= 2 {
         switch strings.to_lower(args[1]) {
         case "on":
@@ -1705,9 +1736,15 @@ cli_density :: proc(session: ^Session, args: []string) {
           return
         }
       }
-      session.layout.density_hue_on = on
+      // OFF only clears the tint if density is what is actually painting - 'density hue off' must not
+      // silently switch off a leash tint the user never asked it about.
+      if on {
+        session.layout.mob_tint = .Density
+      } else if session.layout.mob_tint == .Density {
+        session.layout.mob_tint = .None
+      }
       farm_toggle_save(session)
-      fmt.printfln("radar density-hue: %s - monster dots %s.", on ? "ON" : "OFF", on ? "tinted by local pack size (lone red -> dense green)" : "flat red")
+      fmt.printfln("radar density-hue: %s - monster dots %s. ('mobtint' is the full command)", on ? "ON" : "OFF", on ? "tinted by local pack size (lone red -> dense green)" : "flat red")
       return
     case:
       if _, isnum := strconv.parse_f64(args[0]); isnum {
