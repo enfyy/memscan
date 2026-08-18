@@ -116,6 +116,24 @@ TC_Stage :: enum {
   Excluded,
 }
 
+// The rung's name as a person would say it. Used by the pick trace and by the per-stage tally on
+// `script`, which is what makes a claim like "it stopped staying on packs" checkable instead of a feel.
+tc_stage_name :: proc(stage: TC_Stage) -> string {
+  NAMES := [TC_Stage]string {
+    .None     = "none",
+    .Aggro    = "aggro",
+    .Melee    = "melee",
+    .Avoid    = "avoid",
+    .Cluster  = "pack",
+    .Pocket   = "in-range",
+    .Nearest  = "nearest",
+    .Density  = "density",
+    .Sweep    = "sweep",
+    .Excluded = "excluded",
+  }
+  return NAMES[stage]
+}
+
 // Everything the pick cascade reads, snapshotted so a pick never touches live session state mid-run.
 // The live picker (tc_select) builds one from the session and applies the result back; the debug
 // predictor (tc_predict_order) builds one and then mutates a LOCAL copy across simulated kills. Ranges
@@ -128,9 +146,6 @@ Pick_Ctx :: struct {
   now:           i64,
   name_filtered: bool, // len(names) > 0 (reported by tdbg; no longer gates the melee rung)
   require_fresh: bool, // auto (true) vs manual target_closest (false)
-  aggro_on:      bool, // ladder rung 1 enabled (session.aggro_first_on)
-  melee_on:      bool, // ladder rung 2 enabled (session.melee_first_on)
-  pocket_on:     bool, // ladder rung 4 enabled (session.pocket_on)
   gate:          bool, // proactive reach filter on
   sweep_on:      bool, // a painted lane is armed (session.sweep_on) - in-range-only selection, see tc_pick_one
   fence_on:      bool, // geo-fence gate on (session.fence.active) - skip mobs outside the fenced area
@@ -142,28 +157,59 @@ Pick_Ctx :: struct {
   engage:        f32, // bow/pocket radius (BOW_RANGE today)
   recent:        []TC_Recent, // cooldown set (skip just-killed); session.tc_recent live, a copy in sim
   blocked:       []TC_Recent, // stuck-blacklist set; session.auto_blocked live, a copy in sim
+  density_on:    bool, // MASTER enable for the cluster + density rungs; false = the plain cascade
   density:       []int, // per-candidate local pack size (index-aligned to cands); nil when density is off
-  density_on:    bool, // master enable for the cluster/density stages; false = the v0.4.0 cascade exactly
   min_gain:      int, // extra pack members a farther pack needs to steal the pick (density stage gate 1)
   max_detour:    f32, // max extra walk distance (world units) for that detour (density stage gate 2)
   cluster_committed:  bool, // a previous pick locked onto a pack; keep eating it (cluster stage)
   cluster_origin_pos: [3]f32, // where that commitment started - the leash reference (see cluster_advance)
 }
 
-// Skip test for one candidate: already consumed (alive[i]==false), on the recently-targeted cooldown,
-// stuck-blacklisted, or (when gated) proactively unreachable. Reads the cooldown/blocked sets from ctx
-// so a simulation can pass local copies. `alive` nil = every candidate still in the pool. Manual
-// selection leaves ctx.gate false so it still honours an explicit pick behind cover.
-tc_cand_skip :: proc(session: ^Session, ctx: Pick_Ctx, cands: []TC_Cand, i: int, alive: []bool) -> bool {
+// Why one candidate was dropped. The picker used to answer this as a plain bool, which is exactly how
+// "it noticed something and stopped" stayed a mystery: `kill` failed with nothing to say, and the real
+// answer ("all four were blacklisted") was computed and thrown away on every pass. See tc_skip_census.
+TC_Skip_Reason :: enum u8 {
+  None, // eligible
+  Consumed, // already taken earlier in this same pass (alive[i] == false)
+  Cooldown, // picked too recently - TC_RECENT_NS
+  Blacklisted, // gave up walking to it before - BLOCKED_NS
+  Unreachable, // the proactive reach gate says the path is blocked
+  Outside_Fence, // not inside the configured geo-fence area
+  Fence_Path, // an avoid(!) zone lies across the path to it
+}
+
+// "The picker has GIVEN UP on this object" - the one picker gate cheap enough for a condition asked at
+// tick rate, and the only one that means a `kill` aimed at it cannot possibly succeed.
+//
+// WHY A CONDITION NEEDS THIS: `WHEN mob_in_range DO kill` sitting above `WHEN always DO patrol` stalled
+// forever, because the condition saw a monster `kill_give_up` had already blacklisted - so the rule won
+// every tick, its kill failed every tick, and patrol never ran again. A WHEN has to agree with the
+// picker about what is unreachable or the list starves. See RULE_ABORT_BACKOFF_NS for the other half.
+//
+// THE RECENT-PICK COOLDOWN IS DELIBERATELY NOT CONSULTED, and getting that wrong cost a boss fight:
+// focus_set_obj calls tc_mark_recent on every LOCK, so the mob a `kill` is currently fighting is on
+// that list for TC_RECENT_NS. A condition that honoured it went false a moment after the fight started,
+// which stopped its own `while` rule and handed the list to whatever was below - the character walked
+// away from a live boss. The cooldown means "do not RE-PICK this yet", which is a picker concern; it
+// has never meant "this is not there". Corpses are already excluded upstream, where radar_gather_movers
+// drops movers with HP <= 0.
+tc_obj_given_up_on :: proc(blocked: []TC_Recent, obj: uintptr, now: i64) -> bool {
+  return recent_list_contains(blocked, obj, now, BLOCKED_NS)
+}
+
+// Skip test for one candidate, with the reason. Reads the cooldown/blocked sets from ctx so a
+// simulation can pass local copies. `alive` nil = every candidate still in the pool. Manual selection
+// leaves ctx.gate false so it still honours an explicit pick behind cover.
+tc_cand_reason :: proc(session: ^Session, ctx: Pick_Ctx, cands: []TC_Cand, i: int, alive: []bool) -> TC_Skip_Reason {
   if alive != nil && !alive[i] {
-    return true
+    return .Consumed
   }
   c := cands[i]
   if recent_list_contains(ctx.recent, c.obj, ctx.now, TC_RECENT_NS) {
-    return true
+    return .Cooldown
   }
   if recent_list_contains(ctx.blocked, c.obj, ctx.now, BLOCKED_NS) {
-    return true
+    return .Blacklisted
   }
   // Reach is tested from live_player, NOT player_pos. player_pos is where the batch was MEASURED -
   // for a pre-selected batch that is the spot you killed the last mob at, which can be a long way from
@@ -172,15 +218,55 @@ tc_cand_skip :: proc(session: ^Session, ctx: Pick_Ctx, cands: []TC_Cand, i: int,
   // with preselect on it made the collision gate quietly consult the wrong origin on every pick.
   // Every other gate in this file already measures from live_player - see the pocket/in-range note below.
   if ctx.gate && !cand_reachable(session, ctx.world, ctx.live_player, c.pos) {
-    return true
+    return .Unreachable
   }
   if ctx.fence_on && !fence_contains(session.fence, c.pos[0], c.pos[2]) {
-    return true // outside the configured geo-fence area (or inside an exclude/avoid carve-out)
+    return .Outside_Fence // outside the configured geo-fence area (or inside an exclude/avoid carve-out)
   }
   if ctx.fence_on && fence_blocks_path(session.fence, ctx.player_pos[0], ctx.player_pos[2], c.pos[0], c.pos[2]) {
-    return true // an avoid(!) zone lies across the path - can't reach this mob without entering the no-go zone
+    return .Fence_Path // an avoid(!) zone lies across the path - can't reach it without entering the no-go zone
   }
-  return false
+  return .None
+}
+
+// The bool form every rung uses. Kept as its own proc so the rungs read the way they always did.
+tc_cand_skip :: proc(session: ^Session, ctx: Pick_Ctx, cands: []TC_Cand, i: int, alive: []bool) -> bool {
+  return tc_cand_reason(session, ctx, cands, i, alive) != .None
+}
+
+// Count WHY nothing was eligible, for the one line that explains a failed pick. Only ever called on the
+// failure path, so the second pass over the candidates costs nothing in the normal case - and a list of
+// tens is nothing next to the scan that produced it either way.
+tc_skip_census :: proc(session: ^Session, ctx: Pick_Ctx, cands: []TC_Cand, alive: []bool) -> (counts: [TC_Skip_Reason]int) {
+  for _, i in cands {
+    counts[tc_cand_reason(session, ctx, cands, i, alive)] += 1
+  }
+  return
+}
+
+// Render a census as "4 blacklisted, 2 reach-gated". Empty string when nothing was skipped, which is
+// itself the answer: the candidates were eligible and a rung simply had no opinion.
+tc_skip_census_text :: proc(counts: [TC_Skip_Reason]int, allocator := context.temp_allocator) -> string {
+  LABELS := [TC_Skip_Reason]string {
+    .None          = "",
+    .Consumed      = "already taken",
+    .Cooldown      = "on cooldown",
+    .Blacklisted   = "blacklisted",
+    .Unreachable   = "reach-gated",
+    .Outside_Fence = "outside the fence",
+    .Fence_Path    = "fenced off",
+  }
+  b := strings.builder_make(allocator)
+  for reason in TC_Skip_Reason {
+    if reason == .None || counts[reason] == 0 {
+      continue
+    }
+    if strings.builder_len(b) > 0 {
+      strings.write_string(&b, ", ")
+    }
+    fmt.sbprintf(&b, "%d %s", counts[reason], LABELS[reason])
+  }
+  return strings.to_string(b)
 }
 
 // ===========================================================================
@@ -196,7 +282,7 @@ tc_cand_skip :: proc(session: ^Session, ctx: Pick_Ctx, cands: []TC_Cand, i: int,
 // is a wrapper around rung_aggro. Sharing the proc is what stops a node and the built-in ladder from
 // drifting apart - the same reason tc_pick_one was factored out of tc_select in the first place.
 //
-// The ENABLE checks (ctx.aggro_on, ctx.melee_on, ctx.density_on, ...) deliberately stay in
+// The remaining enable checks (ctx.avoid_on, ctx.sweep_on) deliberately stay in
 // tc_pick_one rather than moving into the rungs: in a chart the node's PRESENCE is the enable, so a
 // rung called directly must just run. Preconditions that are logic rather than configuration - is
 // there a cluster commitment, is the density array sized - stay inside their rung.
@@ -279,9 +365,24 @@ rung_melee :: proc(session: ^Session, cands: []TC_Cand, ctx: Pick_Ctx, alive: []
 // Rung 3 - AVOID: right after a stuck-skip, prefer the nearest eligible mob on the OPPOSITE side of us
 // from the one we jammed on (dot(player->cand, avoid_dir) < 0), so we walk away from the wall instead
 // of back into it.
+//   ONE-SHOT. ctx.avoid_on is a transient flag armed by auto_skip_blocked and spent by the next pick
+// that sticks - never a user setting. A caller that hardcodes it true turns a nudge into a permanent
+// half-plane preference, and because this rung outranks pocket and has no distance bound, that reads
+// as the bot ignoring the mobs at its feet. See script_pick_ctx.
+//   Sides are measured from ctx.live_player, not the ranking anchor: "which side of me is it on" is a
+// question about where the character IS, and with a prefetched batch the anchor is the last kill spot,
+// up to attack_range away - far enough to put a candidate on the wrong side of the test. Same fix
+// rung_pocket already carries for its gate.
 rung_avoid :: proc(session: ^Session, cands: []TC_Cand, ctx: Pick_Ctx, alive: []bool) -> (idx: int, stage: TC_Stage) {
+  // The hint is tested HERE, not at the call site, for the same reason rung_cluster tests density_on
+  // itself: a rung that answers differently depending on who asked is exactly the drift tc_pick_one was
+  // factored out to prevent. It used to be a call-site `if`, and that is how the enable got dropped -
+  // a second caller (script_pick_ctx) simply passed true and no rung was in a position to disagree.
+  if !ctx.avoid_on {
+    return -1, .None
+  }
   for c, i in cands {
-    if !cand_is_opposite(ctx.player_pos, c.pos, ctx.avoid_dir) {
+    if !cand_is_opposite(ctx.live_player, c.pos, ctx.avoid_dir) {
       continue // cheap direction test first; only reach-check opposite-side candidates
     }
     if tc_cand_skip(session, ctx, cands, i, alive) {
@@ -333,7 +434,10 @@ rung_pocket :: proc(session: ^Session, cands: []TC_Cand, ctx: Pick_Ctx, alive: [
 // eligible member left (wiped or all blocked), landing in the density/nearest rungs for a fresh pick.
 //   The commitment test is a precondition, not a switch, so it lives here rather than at the call site.
 rung_cluster :: proc(session: ^Session, cands: []TC_Cand, ctx: Pick_Ctx, alive: []bool) -> (idx: int, stage: TC_Stage) {
-  if !ctx.cluster_committed || !ctx.last_kill_set {
+  // The master enable is checked HERE rather than at the call site, unlike the pre-cutover version: a
+  // behaviour can call a rung directly, and a rung that answered differently depending on who asked is
+  // exactly the drift tc_pick_one was factored out to prevent.
+  if !ctx.density_on || !ctx.cluster_committed || !ctx.last_kill_set {
     return -1, .None
   }
   cr := density_radius(ctx.engage)
@@ -372,8 +476,8 @@ rung_cluster :: proc(session: ^Session, cands: []TC_Cand, ctx: Pick_Ctx, alive: 
 //   The density array being sized to cands is a precondition, not a switch - without it there is nothing
 // to rank, so the rung reports nothing and the caller falls through to plain nearest.
 rung_density :: proc(session: ^Session, cands: []TC_Cand, ctx: Pick_Ctx, alive: []bool) -> (idx: int, stage: TC_Stage) {
-  if len(ctx.density) != len(cands) {
-    return -1, .None
+  if !ctx.density_on || len(ctx.density) != len(cands) {
+    return -1, .None // see rung_cluster for why the enable is tested inside the rung
   }
   nearest := -1
   for _, i in cands {
@@ -424,15 +528,18 @@ rung_nearest :: proc(session: ^Session, cands: []TC_Cand, ctx: Pick_Ctx, alive: 
 // (-1, .None) when nothing is eligible. Pure: reads ctx + game memory, mutates neither session nor ctx.
 // The PRIORITY LADDER, in the order it actually runs (each rung fully answers the pick; only if it
 // finds nothing does the next get a say):
-//   1 aggro   - a mob that is coming for US (ctx.aggro_on)
-//   2 melee   - a mob on top of us, within ctx.melee (ctx.melee_on)
+//   1 aggro   - a mob that is coming for US
+//   2 melee   - a mob on top of us, within ctx.melee
 //   3 avoid   - one-shot post-stuck steer to the opposite side (part of stuck recovery)
-//   4 pocket  - inside attack_range, ranked nearest-to-last-kill / pack stickiness (ctx.pocket_on)
+//   4 pocket  - inside attack_range, ranked nearest-to-last-kill / pack stickiness
 //   5 cluster - keep eating a committed pack (density on)
 //   6 density - detour to a denser pack past the mingain/detour gate (density on)
 //   7 nearest - always-on fallback
-// With density off rungs 5+6 are dead code. Rungs 1/2/4 are user-switchable (`priority`); turning all
-// three off leaves avoid+nearest, i.e. "always take the closest eligible mob".
+// With density off (the default) rungs 5+6 are dead code, and `density on|off` is the only rung switch
+// left - rungs 1/2/4 are unconditional. An older comment here advertised a `priority` command for them;
+// it and its aggro_first_on / melee_first_on / pocket_on config keys are gone, so do not go looking.
+//   Rung 3 is not a rung you turn on either: ctx.avoid_on is a one-shot flag the picker spends, so on
+// an ordinary pick the live ladder is 1, 2, 4, 7.
 //   SWEEP mode replaces the whole ladder while a painted lane is armed - see the short-circuit below.
 // Every rung body lives in its own rung_* proc above; this proc is only their order and their enables.
 tc_pick_one :: proc(session: ^Session, cands: []TC_Cand, ctx: Pick_Ctx, alive: []bool) -> (idx: int, stage: TC_Stage) {
@@ -443,27 +550,23 @@ tc_pick_one :: proc(session: ^Session, cands: []TC_Cand, ctx: Pick_Ctx, alive: [
   if ctx.require_fresh && ctx.sweep_on {
     return rung_sweep(session, cands, ctx, alive)
   }
-  if ctx.require_fresh && ctx.aggro_on {
+  // AUTO ONLY from here down. An explicit `tc` / `target_at` is the user naming a mob by hand and gets
+  // the plain nearest-eligible answer; everything above that is the farm brain deciding for itself.
+  if ctx.require_fresh {
     if i, st := rung_aggro(session, cands, ctx, alive); i >= 0 {
       return i, st
     }
-  }
-  if ctx.require_fresh && ctx.melee_on {
     if i, st := rung_melee(session, cands, ctx, alive); i >= 0 {
       return i, st
     }
-  }
-  if ctx.require_fresh && ctx.avoid_on {
+    // The one rung with a precondition outside the candidate list: it only means anything right after
+    // a skip armed the opposite-side hint, which rung_avoid checks for itself.
     if i, st := rung_avoid(session, cands, ctx, alive); i >= 0 {
       return i, st
     }
-  }
-  if ctx.require_fresh && ctx.pocket_on {
     if i, st := rung_pocket(session, cands, ctx, alive); i >= 0 {
       return i, st
     }
-  }
-  if ctx.require_fresh && ctx.density_on {
     if i, st := rung_cluster(session, cands, ctx, alive); i >= 0 {
       return i, st
     }
@@ -762,6 +865,93 @@ read_player_objid :: proc(session: ^Session) -> (id: u32, ok: bool) {
   return 0, false
 }
 
+// `aggro [radius]` - how many monsters are coming for you, and how many are still idle.
+//
+// THE ONE-SHOT INSTRUMENT FOR AN AOE FARM'S PHASE SWITCH. The `aoefarm` behaviour flips from collecting
+// to clearing on exactly these two counts (the `aggro` and `free_mobs` conditions), so "why is it still
+// collecting" / "why did it stop pulling" has no answer without being able to read them. It also settles
+// the question mob_targets_player's own comment leaves open: whether m_idDest survives the switch to
+// AI2_ATTACK when a monster arrives, which you find out by standing in a pile and running this.
+//
+// It counts off tc_collect_cands, the SAME batch the picker and `pull` choose from, so the numbers here
+// and the verb's decisions cannot disagree. Read-only.
+cli_aggro :: proc(session: ^Session, args: []string) {
+  if !session.attached {
+    fmt.println("not attached")
+    return
+  }
+  if session.layout.iddest_off == 0 || session.layout.objid_off == 0 {
+    fmt.println("aggro: iddest_off/objid_off are not pinned - run `setup <your name>` (see `status`)")
+    return
+  }
+  radius := f32(0)
+  if len(args) > 0 {
+    if v, ok := strconv.parse_f64(args[0]); ok {
+      radius = f32(v)
+    } else {
+      fmt.printfln("aggro: '%s' is not a distance", args[0])
+      return
+    }
+  }
+  my_id, idok := read_player_objid(session)
+  if !idok || my_id == 0 {
+    fmt.println("aggro: could not read your own objid")
+    return
+  }
+  world, player, player_pos, aok := tc_resolve_anchors(session)
+  if !aok {
+    fmt.println("aggro: could not read the world/player anchors")
+    return
+  }
+  cands := tc_collect_cands(session, nil, world, player, player_pos)
+  now := time.now()._nsec
+  melee, engage := pick_ranges(session)
+  pick_context := Pick_Ctx {
+    player_pos    = player_pos,
+    live_player   = player_pos,
+    world         = world,
+    now           = now,
+    require_fresh = true,
+    gate          = reach_gate_active(session),
+    fence_on      = session.fence.active,
+    melee         = melee,
+    engage        = engage,
+    recent        = session.tc_recent[:],
+    blocked       = session.auto_blocked[:],
+  }
+  on_me, idle, idle_eligible, in_radius := 0, 0, 0, 0
+  nearest_attacker := f32(1e30)
+  for c, i in cands {
+    if radius > 0 && c.d > radius {
+      continue
+    }
+    in_radius += 1
+    if c.aggro {
+      on_me += 1
+      nearest_attacker = min(nearest_attacker, c.d)
+      continue
+    }
+    idle += 1
+    if tc_cand_reason(session, pick_context, cands[:], i, nil) == .None {
+      idle_eligible += 1
+    }
+  }
+  where_ := radius > 0 ? fmt.tprintf("within %.0fu", radius) : "anywhere in the scan"
+  fmt.printfln("%d on you, %d idle (%d of them pullable) - %d monsters %s", on_me, idle, idle_eligible, in_radius, where_)
+  if on_me > 0 {
+    fmt.printfln("  nearest attacker %.1fu away", nearest_attacker)
+  }
+  // The gap between `idle` and `idle_eligible` is what makes a pull rule abort while free_mobs still
+  // says yes, so name the reasons rather than leaving it as a difference of two numbers.
+  if idle_eligible < idle {
+    census := tc_skip_census(session, pick_context, cands[:], nil)
+    if why := tc_skip_census_text(census); why != "" {
+      fmt.printfln("  not pullable: %s", why)
+    }
+  }
+  fmt.printfln("  `free_mobs %d` holds; `aggro 0 %d` holds", max(1, idle_eligible), max(1, on_me))
+}
+
 // The density scorer's neighborhood radius (world units) - what counts as one "pack". Derived from the
 // engage range so it scales with reach, floored so a melee character (tiny engage) still sees real
 // clusters rather than only point-blank neighbors.
@@ -981,7 +1171,7 @@ tc_finish_select :: proc(
   // Density steering (auto only): precompute per-candidate pack sizes so the cluster/density stages can
   // read them. Skipped entirely when off or for manual picks, so tc pays no O(n^2) cost.
   dens: []int = nil
-  if require_fresh && session.layout.density_on {
+  if require_fresh && setting_on_session(session, .Density) {
     dens = compute_densities(cands, density_radius(engage))
   }
   recent := session.tc_recent[:]
@@ -998,9 +1188,6 @@ tc_finish_select :: proc(
     now           = now,
     name_filtered = len(names) > 0,
     require_fresh = require_fresh,
-    aggro_on      = session.aggro_first_on, // ladder rung 1 (see tc_pick_one)
-    melee_on      = session.melee_first_on, // rung 2
-    pocket_on     = session.pocket_on,      // rung 4
     gate          = require_fresh && reach_gate_active(session), // reach filter (auto only; see reach_gate_active for the three ways it comes off)
     sweep_on      = session.sweep_on, // painted lane armed -> in-range-only selection (auto only)
     fence_on      = session.fence.active, // geo-fence gate (auto + manual when active; 'fence off' to override)
@@ -1012,10 +1199,10 @@ tc_finish_select :: proc(
     engage        = engage,
     recent        = recent,
     blocked       = session.auto_blocked[:],
+    density_on    = setting_on_session(session, .Density),
     density       = dens,
-    density_on    = session.layout.density_on,
-    min_gain      = session.layout.density_min_gain,
-    max_detour    = session.layout.density_max_detour,
+    min_gain      = int(setting_num_session(session, .Density_Min_Gain)),
+    max_detour    = f32(setting_num_session(session, .Density_Max_Detour)),
     cluster_committed  = session.cluster_committed,
     cluster_origin_pos = session.cluster_origin_pos,
   }
@@ -1026,7 +1213,7 @@ tc_finish_select :: proc(
     }
     idx = 0 // manual: fall back to the closest
   } else if require_fresh {
-    session.auto_avoid_on = false // one-shot: consumed by this auto pick
+    auto_avoid_clear(session) // one-shot: consumed by this auto pick
   }
   chosen := cands[idx]
   sel = idx
@@ -1042,18 +1229,12 @@ tc_finish_select :: proc(
     session.auto_sel_pos = chosen.pos
     session.auto_sel_obj = chosen.obj
     session.auto_sel_set = true
-    lb_note_commit(session, chosen.obj, len(dens) == len(cands) ? dens[idx] : 0) // leaderboard kill attribution (no-op unless recording)
-    // Carry the cluster commitment forward (density feature). Forced off when the toggle is off, so
-    // switching density off mid-run cleans the state up immediately.
-    if session.layout.density_on {
-      pack := len(dens) == len(cands) ? dens[idx] : 0
-      session.cluster_committed, session.cluster_origin_pos = cluster_advance(
-        session.cluster_committed, session.cluster_origin_pos, stage, chosen.pos, pack, density_radius(engage),
-      )
-    } else {
-      session.cluster_committed = false
-      session.cluster_origin_pos = {}
-    }
+    lb_note_commit(session, chosen.obj, len(dens) == len(cands) ? dens[idx] : 0) // kill attribution (leaderboard + species tally)
+    // Carry the cluster commitment forward.
+    pack := len(dens) == len(cands) ? dens[idx] : 0
+    session.cluster_committed, session.cluster_origin_pos = cluster_advance(
+      session.cluster_committed, session.cluster_origin_pos, stage, chosen.pos, pack, density_radius(engage),
+    )
   }
   return .Picked, chosen.obj, chosen.d, sel, total
 }
@@ -1140,7 +1321,7 @@ tc_finish_precompute :: proc(
   now := time.now()._nsec
   melee, engage := pick_ranges(session)
   dens: []int = nil
-  if session.layout.density_on {
+  if setting_on_session(session, .Density) {
     dens = compute_densities(cands, density_radius(engage))
   }
   // Exclude the current focus from the pick via a local cooldown copy (never mutate session state here).
@@ -1154,9 +1335,6 @@ tc_finish_precompute :: proc(
     now           = now,
     name_filtered = len(names) > 0,
     require_fresh = true,
-    aggro_on      = session.aggro_first_on, // ladder rung 1 (see tc_pick_one)
-    melee_on      = session.melee_first_on, // rung 2
-    pocket_on     = session.pocket_on,      // rung 4
     gate          = reach_gate_active(session), // hunt commits even to a blocked target (see tc_finish_select)
     sweep_on      = session.sweep_on, // (sweep_tick disables pre-select outright, but keep the ctx honest)
     fence_on      = session.fence.active,
@@ -1167,10 +1345,10 @@ tc_finish_precompute :: proc(
     engage        = engage,
     recent        = local_recent[:],
     blocked       = session.auto_blocked[:],
+    density_on    = setting_on_session(session, .Density),
     density       = dens,
-    density_on    = session.layout.density_on,
-    min_gain      = session.layout.density_min_gain,
-    max_detour    = session.layout.density_max_detour,
+    min_gain      = int(setting_num_session(session, .Density_Min_Gain)),
+    max_detour    = f32(setting_num_session(session, .Density_Max_Detour)),
     cluster_committed  = session.cluster_committed, // READ only - commit-time cluster_advance mutates it
     cluster_origin_pos = session.cluster_origin_pos,
   }
@@ -1345,6 +1523,35 @@ STUCK_NS :: i64(2_500_000_000) // ~2.5s of no progress while far -> blocked
 ARRIVE_DIST :: f32(3.0) // within this of the target = arrived / in melee; never flagged
 PROGRESS_EPS :: f32(0.5) // a distance drop >= this counts as making progress
 
+// THE OTHER QUESTION - "is the character moving at all?" - and the reason a wall-jam can be called in
+// under a second without making the plateau above trigger-happy. The two are not the same fact:
+// sliding along a rock closes no distance while moving perfectly well, and pressing into one covers no
+// ground at all. Only the second reads as a bot from the outside, and only the second can be judged
+// quickly, because a walking character covers WALK_MOTION_EPS in a fraction of a second at any speed.
+//
+// The client tells us nothing here. A blocked walk is not reported, flagged or cancelled - the mover
+// keeps pushing into the obstacle for as long as you let it (the "target is blocked" message is the
+// ATTACK path, which is a different check entirely). So this is measured, and the guards against
+// measuring a stall that is not one are: a grace after every destination write, because the character
+// turns before it walks; a minimum run of consecutive samples, because a leg that was not being polled
+// has not been observed; and a read-back of the destination fields before geometry gets the blame
+// (walk_dest_armed - a walk something else cancelled is not an obstacle).
+WALK_MOTION_EPS :: f32(0.75) // ground covered that counts as moving (well under 100ms of walking)
+WALK_JAM_NS :: i64(700_000_000) // that much ground uncovered, destination armed -> jammed
+WALK_JAM_MIN_SAMPLES :: 12 // consecutive not-moving polls before the clock is believed (~240ms)
+WALK_AIM_GRACE_NS :: i64(350_000_000) // after a destination write: turning in place is not a stall
+WALK_REAIM_NS :: i64(200_000_000) // min gap between re-issues of a destination the client dropped
+// Longer than this between two polls of the same walk and the step was not running at all - a higher
+// rule had control, or the machine was paused. Time nobody was watching is not evidence of standing
+// still, so the observation starts again. The tick is ~20ms, so anything near half a second is a
+// suspension rather than a slow frame.
+WALK_OBSERVE_GAP_NS :: i64(400_000_000)
+WALK_DEST_MATCH :: f32(1.0) // m_vDestPos this far from ours is somebody else's destination
+
+// Dropping a target costs more than stepping around one, so `approach` waits longer on the motion
+// clock than a route leg does before acting on it. Still well under the plateau it short-circuits.
+APPROACH_JAM_NS :: i64(1_500_000_000)
+
 // The same idea one level up, for the `approach` block: how long it may fail to GAIN ON THE TARGET
 // before that counts as a chase it is losing. Deliberately longer than STUCK_NS - a mob that turns and
 // walks a few steps costs you ground for a moment without the approach being in any trouble, and a
@@ -1385,11 +1592,14 @@ CLUSTER_LEASH_MULT :: f32(3.0)
 // attack_range is unset. melee is a short "on top of us" radius, capped to engage. Shared by the live
 // picker (tc_select) and the debug predictor (tc_predict_order) so the two never drift.
 pick_ranges :: proc(session: ^Session) -> (melee: f32, engage: f32) {
-  engage = f32(session.layout.attack_range)
+  // Through the resolver, so a behaviour that states its own melee radius is honoured here rather than
+  // only wherever a block happened to pass an argument. attack_range is global by design and resolves
+  // to the same number either way. See settings.odin.
+  engage = f32(setting_num_session(session, .Attack_Range))
   if engage <= 0 {
     engage = BOW_RANGE
   }
-  melee = f32(session.layout.melee_range)
+  melee = f32(setting_num_session(session, .Melee_Range))
   if melee <= 0 {
     melee = MELEE_RANGE // cfg key absent/zeroed - fall back to the compiled-in seed
   }
@@ -1461,3 +1671,269 @@ focus_obj_live :: proc(session: ^Session, obj: uintptr) -> bool {
   return vtable >= base && vtable < mod_end
 }
 
+
+// ===========================================================================
+// `density` - the master switch over ladder rungs 5 and 6
+// ===========================================================================
+
+// density | density on|off | density mingain <n> | density detour <n> | density hue [on|off]
+//
+// Cluster steering is the one part of the picker that will deliberately WALK AWAY from a perfectly good
+// mob to reach a better pack. That is a real strategy on an open field and a liability everywhere else,
+// so it is OFF by default and always has been - `FLYFF_DENSITY_ON :: false`, "the plain cascade".
+//
+// IT WENT MISSING IN THE RULE-LIST CUTOVER, and the way it went missing is worth remembering: the two
+// gate VALUES (mingain, detour) survived into flyff.cfg and the switch did not. So a config tuned while
+// the feature was inert came back with those numbers driving live detours, and `auto` started jumping
+// between packs. If a feature has an enable and some tuning, they live or die together.
+cli_density :: proc(session: ^Session, args: []string) {
+  usage :: "usage: density [on|off]  |  density mingain <n>  |  density detour <n>  |  density hue [on|off]"
+  if len(args) >= 1 {
+    switch strings.to_lower(args[0]) {
+    case "on", "off":
+      session.layout.density_on = args[0] == "on"
+      // A commitment made under the old setting must not outlive the switch: cluster_advance leaves
+      // `committed` set on the session, and re-enabling later would resume eating a pack chosen in a
+      // different place at a different time.
+      session.cluster_committed = false
+      session.cluster_origin_pos = {}
+    case "mingain":
+      if len(args) < 2 {
+        fmt.eprintln(usage)
+        return
+      }
+      n, nok := strconv.parse_int(args[1])
+      if !nok || n < 0 {
+        fmt.eprintln("mingain wants a whole number >= 0 (extra pack members, e.g. 3).")
+        return
+      }
+      session.layout.density_min_gain = n
+    case "detour":
+      if len(args) < 2 {
+        fmt.eprintln(usage)
+        return
+      }
+      v, vok := strconv.parse_f64(args[1])
+      if !vok || v < 0 {
+        fmt.eprintln("detour wants a distance >= 0 in world units (e.g. 20).")
+        return
+      }
+      session.layout.density_max_detour = f32(v)
+    case "hue":
+      // Radar display only, no picker effect. It is a COMPAT ALIAS now: the monster-dot tint became an
+      // enum when the leash mode joined it (two modes painting one pixel is not a state the map can
+      // render), and `mobtint` is the command that owns it. Handled inline (own save + message + return)
+      // so it does not also print the cluster-steering status, which it has nothing to do with.
+      on := session.layout.mob_tint != .Density
+      if len(args) >= 2 {
+        switch strings.to_lower(args[1]) {
+        case "on":
+          on = true
+        case "off":
+          on = false
+        case:
+          fmt.eprintln("usage: density hue [on|off]")
+          return
+        }
+      }
+      // OFF only clears the tint if density is what is actually painting - 'density hue off' must not
+      // silently switch off a leash tint the user never asked it about.
+      if on {
+        session.layout.mob_tint = .Density
+      } else if session.layout.mob_tint == .Density {
+        session.layout.mob_tint = .None
+      }
+      farm_toggle_save(session)
+      fmt.printfln("radar density-hue: %s - monster dots %s. ('mobtint' is the full command)", on ? "ON" : "OFF", on ? "tinted by local pack size (lone red -> dense green)" : "flat red")
+      return
+    case:
+      if _, isnum := strconv.parse_f64(args[0]); isnum {
+        fmt.eprintln("the numeric density weight is retired - use 'density on' plus 'density mingain <n>' / 'density detour <n>'.")
+      } else {
+        fmt.eprintln(usage)
+      }
+      return
+    }
+    farm_toggle_save(session)
+  }
+  if session.layout.density_on {
+    fmt.printfln(
+      "density steering: ON (mingain=%d detour=%v) - auto sticks to a mob pack until it's wiped; a farther pack steals the pick only with >=%d more members within %v extra walk.",
+      session.layout.density_min_gain,
+      session.layout.density_max_detour,
+      session.layout.density_min_gain,
+      session.layout.density_max_detour,
+    )
+    fmt.println("  the 'pack' and 'density' rows in `script`'s picks tally are these two rungs choosing.")
+  } else {
+    fmt.println("density steering: OFF - the plain ladder (aggro, melee, in-range, nearest). 'density on' to let auto walk to a denser pack.")
+  }
+}
+
+// ===========================================================================
+// Ladder self-test: the density master switch, both directions
+// ===========================================================================
+
+// THE REGRESSION THIS EXISTS FOR. The rule-list cutover deleted `density_on` while keeping
+// density_min_gain / density_max_detour in flyff.cfg, which pinned cluster steering permanently ON.
+// The symptom was `auto` walking off to a denser pack instead of clearing the one it was standing in -
+// "the pick order got jumpy" - and nothing in the suite could have noticed, because every test asked
+// whether the rungs WORK and none asked whether they can be turned off.
+//
+// Both directions are asserted on purpose. A test that only proved "off means off" would pass just as
+// well if the two rungs were broken outright, which is the other way to lose pack steering.
+//
+// Fully synthetic: candidates are made up, no game and no session state beyond the layout flag, so this
+// runs headless and cannot go flaky.
+ladder_density_selftest :: proc() {
+  fmt.println("  --- ladder: density master switch ---")
+  fails := 0
+
+  // Two mobs close by and a tight knot of five further out. With steering ON the knot should win the
+  // pick (it is worth the walk); with it OFF nothing may ever answer .Cluster or .Density.
+  cands := make([dynamic]TC_Cand, context.temp_allocator)
+  append(&cands, TC_Cand{obj = 0x1000, pos = {0, 0, 4}, d = 4})
+  append(&cands, TC_Cand{obj = 0x1001, pos = {0, 0, 6}, d = 6})
+  for i in 0 ..< 5 {
+    append(&cands, TC_Cand{obj = uintptr(0x2000 + i), pos = {f32(i), 0, 60}, d = 60 + f32(i)})
+  }
+  engage := f32(16)
+  dens := compute_densities(cands[:], density_radius(engage), context.temp_allocator)
+
+  base := Pick_Ctx {
+    player_pos         = {0, 0, 0},
+    live_player        = {0, 0, 0},
+    now                = time.now()._nsec,
+    require_fresh      = true,
+    melee              = 3,
+    engage             = engage,
+    min_gain           = 2,
+    max_detour         = 200, // permissive, so a refusal can only be the master switch
+    last_kill_set      = true,
+    last_kill_pos      = {0, 0, 60}, // the knot is where we last killed - the cluster leash reference
+    cluster_committed  = true,
+    cluster_origin_pos = {0, 0, 60},
+  }
+
+  // OFF: both rungs must decline even though every other precondition is satisfied.
+  off := base
+  off.density_on = false
+  off.density = dens
+  if idx, stage := rung_cluster(nil, cands[:], off, nil); idx >= 0 {
+    fmt.eprintfln("  FAIL: the cluster rung answered %s with density steering OFF", tc_stage_name(stage))
+    fails += 1
+  }
+  if idx, stage := rung_density(nil, cands[:], off, nil); idx >= 0 {
+    fmt.eprintfln("  FAIL: the density rung answered %s with density steering OFF", tc_stage_name(stage))
+    fails += 1
+  }
+
+  // ON: at least one of them must claim a candidate, or "off" above proves nothing.
+  on := base
+  on.density_on = true
+  on.density = dens
+  ci, _ := rung_cluster(nil, cands[:], on, nil)
+  di, _ := rung_density(nil, cands[:], on, nil)
+  if ci < 0 && di < 0 {
+    fmt.eprintln("  FAIL: neither pack rung claimed a candidate with density steering ON - the OFF case above is vacuous")
+    fails += 1
+  }
+
+  // And the array is the OTHER half of the gate: a rung must not steer by pack size just because a
+  // density array happens to be sized, which is why script_consume_batch stopped computing one when the
+  // feature is off. Sized array + switch off must still decline.
+  if idx, _ := rung_density(nil, cands[:], off, nil); idx >= 0 {
+    fmt.eprintln("  FAIL: a sized density array was enough to steer by pack size on its own")
+    fails += 1
+  }
+
+  if fails == 0 {
+    fmt.println("  PASS: 'density off' silences the cluster + density rungs, 'density on' brings them back, and a sized array alone never steers")
+  }
+}
+
+// The avoid rung is a ONE-SHOT, and the ladder it sits in has to prove it.
+//
+// The bug this guards: script_pick_ctx hardcoded avoid_on = true, so the flag auto_skip_blocked arms
+// after a jam was never spent. rung_avoid outranks pocket and has no distance bound, so `auto` spent
+// entire sessions preferring one half of the field and walking past mobs inside attack_range - the
+// "it doesn't clear what's in range, it targets a far mob" report. Nothing in the suite could have
+// caught it, because every ladder test asked whether a rung WORKS and none asked when it should stay
+// quiet.
+//
+// Asserted at the LADDER level, not just on rung_avoid. A rung-only test passes just as happily with
+// the rung wired in unconditionally, which is precisely the defect - what matters is that tc_pick_one
+// answers .Pocket while the hint is down and .Avoid only while it is up.
+//
+// Case 3 covers the second half of the same fix: the sides are measured from live_player, not from the
+// batch's ranking anchor. Fully synthetic - no game, no session (tc_cand_skip never dereferences it
+// while gate/fence_on are false), so this runs headless and cannot go flaky.
+ladder_avoid_selftest :: proc() {
+  fmt.println("  --- ladder: avoid is a one-shot ---")
+  fails := 0
+
+  // We jammed on something at +Z. The near mob is on that same side and comfortably inside engage (so
+  // pocket wants it); the only opposite-side mob is far outside engage (so ONLY avoid can want it).
+  cands := make([dynamic]TC_Cand, context.temp_allocator)
+  append(&cands, TC_Cand{obj = 0x1000, pos = {0, 0, 4}, d = 4}) // in range, on the avoid side
+  append(&cands, TC_Cand{obj = 0x1001, pos = {0, 0, -60}, d = 60}) // far, opposite side
+  NEAR :: 0
+  FAR :: 1
+
+  base := Pick_Ctx {
+    player_pos    = {0, 0, 0},
+    live_player   = {0, 0, 0},
+    now           = time.now()._nsec,
+    require_fresh = true,
+    melee         = 3, // the near mob at 4 is outside it, so rung 2 cannot answer for us
+    engage        = 16,
+    avoid_dir     = {0, 1}, // pointing at the mob we jammed on, +Z
+  }
+
+  // HINT DOWN: the rung must decline even with a direction still sitting in the context, and the
+  // ladder must take the mob in range.
+  down := base
+  down.avoid_on = false
+  if idx, _ := rung_avoid(nil, cands[:], down, nil); idx >= 0 {
+    fmt.eprintln("  FAIL: the avoid rung steered with its one-shot hint down")
+    fails += 1
+  }
+  if idx, stage := tc_pick_one(nil, cands[:], down, nil); idx != NEAR || stage != .Pocket {
+    fmt.eprintfln(
+      "  FAIL: hint down, the ladder answered %s (candidate %d) - expected the in-range mob as in-range",
+      tc_stage_name(stage),
+      idx,
+    )
+    fails += 1
+  }
+
+  // HINT UP: it must steer, or the case above proves nothing.
+  up := base
+  up.avoid_on = true
+  if idx, stage := tc_pick_one(nil, cands[:], up, nil); idx != FAR || stage != .Avoid {
+    fmt.eprintfln(
+      "  FAIL: hint up, the ladder answered %s (candidate %d) - expected the opposite-side mob as avoid",
+      tc_stage_name(stage),
+      idx,
+    )
+    fails += 1
+  }
+
+  // SIDES COME FROM THE LIVE PLAYER. A prefetched batch is measured from the last kill spot, so the
+  // ranking anchor can sit up to attack_range away - here 10 units along +Z, far enough that the near
+  // mob looks like it is BEHIND us and would be mistaken for the escape route.
+  stale := up
+  stale.player_pos = {0, 0, 10}
+  if idx, stage := tc_pick_one(nil, cands[:], stale, nil); idx != FAR || stage != .Avoid {
+    fmt.eprintfln(
+      "  FAIL: a stale batch anchor changed which side is which - answered %s (candidate %d)",
+      tc_stage_name(stage),
+      idx,
+    )
+    fails += 1
+  }
+
+  if fails == 0 {
+    fmt.println("  PASS: avoid steers only while its one-shot hint is up, in-range wins otherwise, and sides are read from the live player")
+  }
+}

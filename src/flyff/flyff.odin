@@ -19,6 +19,17 @@ FLYFF_HP_OFF :: 0x814 // CMover current HP (LONG); 0 => dead/despawning (don't t
 // offset so it never pins maxHP by mistake (maxHP never hits 0, so pets/corpses would misread as alive).
 FLYFF_PENYA_OFF :: 0 // player penya/gold (u32, inline in CMover); 0 => unpinned (run 'findpenya')
 
+// EXACT kill credit for a mob you never targeted (see the death watch, autofarm.odin). The client's own
+// CDPClient::OnMoverDeath stamps the killer onto the CORPSE - `if (pAttacker->IsPlayer())
+// pMover->m_idMurderer = pAttacker->m_idPlayer;` - so a dead mover carries who gets the kill, and our own
+// player carries the id it is compared against. Both are 0 until `findmurderer` pins them by pairing the
+// value across two corpses we killed, and the watch falls back to the aggro/damage heuristic meanwhile.
+//   murderer_off - CMover::m_idMurderer, read off the corpse (0 on a live mob - the constructor value).
+//   idplayer_off - CMover::m_idPlayer, read off OUR player. Not the OBJID: that is a per-session world
+//                  handle, this is the character id the server attributes kills to.
+FLYFF_MURDERER_OFF :: 0
+FLYFF_IDPLAYER_OFF :: 0
+
 // CMover::m_dwPetId - the SUMMONED-pet flag. Holds the inventory slot of the pet item while a system
 // pet (the loot-collecting kind) is out, and NULL_ID (0xFFFFFFFF) when none is. That is exactly the
 // client's own HasActivatedSystemPet() test (Mover.h: `return m_dwPetId != NULL_ID`).
@@ -99,76 +110,122 @@ FLYFF_MELEE_RANGE :: f32(3.0)
 // one landscape tile (~512u) would need the mover tile-window widened, hence the cap. Slider in Options.
 FLYFF_RADAR_RANGE :: f32(80)
 
-// Density / cluster steering (NOT memory offsets). density_on gates the whole feature: OFF = the plain
-// nearest-mob cascade (v0.4.0-identical); ON = auto commits to a mob pack until it's wiped
-// (cluster_advance) and only detours to a denser pack past a double gate - at least density_min_gain
-// more pack members AND at most density_max_detour extra walk distance (world units). Tune live with
-// `density mingain <n>` / `density detour <n>` + `tdbg`. density_weight is the RETIRED pre-rework
-// continuous weight, kept only so old flyff.cfg files still parse; a positive value migrates to
-// density_on=true on load (flyff_load_cfg). Default off so the picker is unchanged until you opt in.
+// Cluster steering: the picker commits to a mob pack until it is wiped (cluster_advance) and only
+// detours to a denser pack past a double gate - at least density_min_gain more pack members AND at most
+// density_max_detour extra walk distance (world units). density_weight is the RETIRED pre-rework
+// continuous weight, kept only so old flyff.cfg files still parse.
+//
+// density_on IS THE MASTER ENABLE, and it is OFF by default: with it off the ladder is the plain
+// aggro/melee/avoid/pocket/nearest cascade, which is what `auto` has always felt like. It is opt-in
+// because it is the one part of the picker that will deliberately WALK AWAY from a perfectly good mob
+// to reach a better pack, and that reads as the bot jumping around unless you asked for it.
+//
+// It was lost in the rule-list cutover: the two gate VALUES below survived into flyff.cfg and the
+// switch did not, so anyone who had tuned min_gain/max_detour while the feature was inert suddenly had
+// those numbers driving live detours. Restoring it is the fix for "the pick order got jumpy".
 FLYFF_DENSITY_WEIGHT :: 0
 FLYFF_DENSITY_ON :: false
 FLYFF_DENSITY_MIN_GAIN :: 3
 FLYFF_DENSITY_MAX_DETOUR :: f32(20)
-// Radar display only (no picker effect): tint each monster dot by its local pack size (# mobs within
-// density_radius) instead of flat red - lone = red, denser = hue-shifted toward green. Persisted.
-FLYFF_DENSITY_HUE_ON :: false
+// Radar display only (no picker effect): what the monster dots are coloured BY. One enum rather than a
+// bool per mode because the modes all paint the SAME pixel - two of them on at once is not a state the
+// map can render, and two independent bools would let you ask for it. Persisted as `mob_tint`.
+//
+//   .None     flat red (plus the fence/reach/filter dimming, which is orthogonal and always applies)
+//   .Density  local pack size: lone = red, denser = green. The metric compute_densities feeds the picker.
+//   .Leash    how close each monster is to giving up the chase and running home (leash.odin):
+//             fresh = green, about to turn around = red.
+Radar_Mob_Tint :: enum {
+  None,
+  Density,
+  Leash,
+}
+FLYFF_MOB_TINT :: Radar_Mob_Tint.None
 
-// Persisted runtime toggles (NOT memory offsets). preselect/lookalive/reachgate mirror the Session
-// bools so they survive restarts: session.X stays authoritative at runtime, layout.X exists only for
-// the flyff.cfg round-trip (loaded into the session on attach - see on_attach - and written back by
-// cli_preselect / cli_lookalive / cli_reachgate). sfx_on / fx_laser_on are radar-only juice toggles
+// The hold overlay (leash.odin's hold section): the region you can stand in while keeping the whole
+// train, the best spot inside it, which monster is costing you room, and - from spawn ground learned as
+// you walk - which standing spots on the map reach the most monsters. Off by default because it runs a
+// second wide sweep to learn that ground. Persisted as `hold_on`; radar shortcut G.
+FLYFF_HOLD_ON :: false
+
+// Persisted runtime toggles (NOT memory offsets). bgkeys mirrors its Session bool so it survives a
+// restart: session.X stays authoritative at runtime, layout.X exists only for the flyff.cfg round-trip
+// (loaded into the session on attach - see on_attach). sfx_on / fx_laser_on are radar-only juice toggles
 // with the layout as their single source of truth (cli_sfx / cli_fxlaser).
-FLYFF_PRESELECT_ON :: true
-FLYFF_LOOKALIVE_ON :: false
-FLYFF_REACH_GATE_ON :: true
-// Hunt mode: commit to ONE target and never drop it for being far/unreachable (farming's opposite).
-// Suppresses the reach-watch/stuck-plateau target-drops and relaxes the selection reach-gate; when a
-// path is blocked it side-steps around the obstacle instead of abandoning. Standalone - works with or
-// without lookalive. Side-stepping walks the character, so it needs 'findmove' (else it just keeps
-// re-issuing the game's walk-in AI without stepping). See Session.hunt_on / cli_hunt.
-FLYFF_HUNT_ON :: false
-// Combat watch: hold off the target-drop fallbacks (stuck-plateau + reach re-watch) for as long as the
-// locked mob's HP is actually falling. Both fallbacks were written for a farm where mobs die in a hit or
-// two, so "we're not closing in" reliably meant "we're jammed"; against a tanky mob you legitimately
-// stand still for 10+ seconds while whittling it down, and they mis-read that as blocked and dropped the
-// target mid-fight. HP dropping is proof the fight is real, so nothing gets skipped; once damage stops
-// landing for combat_grace seconds the fallbacks come back and a genuinely blocked mob is still dropped.
-// combat_grace must comfortably exceed your slowest hit interval (cast time / attack speed).
-// See auto_combat_watch / auto_in_combat (autofarm.odin) + Session.combat_watch_on.
-FLYFF_COMBAT_WATCH_ON :: true
+// Combat watch: hold off the target-drop watches (stuck-plateau + reach re-check) for as long as the
+// locked mob's HP is actually falling. Those watches assume mobs die in a hit or two, so "we are not
+// closing in" means "we are jammed"; against a tanky mob you legitimately stand still for 10+ seconds
+// and they mis-read that as blocked. HP dropping is proof the fight is real. Must comfortably exceed
+// your slowest hit interval (cast time / attack speed).
 FLYFF_COMBAT_GRACE :: f32(4.0) // seconds since the last HP drop that still count as "in a fight"
 
-// Stuck-detection enable. Session-authoritative like the others; the layout mirror exists only so it
-// PERSISTS - before this key it was the one auto toggle that silently reverted to on every restart.
-FLYFF_AUTO_STUCK_ON :: true
+// THE FOUR FARM TOGGLES. Session-authoritative at runtime; the layout mirror exists only for the
+// flyff.cfg round-trip and is loaded back into the Session on attach (see on_attach). Each has a
+// command of its own - `density`, `preselect`, `reachgate`, `stuck` - because each answers a question
+// you want to be able to change while farming and have stick across restarts.
+//
+// preselect - enumerate the NEXT batch of candidates during the current fight, so the pick after a
+//             kill is instant instead of waiting on a full process scan. On: it is free (the scan runs
+//             on a worker with no lock held) and worth ~100-200ms per kill. Off is for diagnosing.
+// reachgate - proactively skip candidates the collision oracle says you cannot walk to. Off makes the
+//             picker take them anyway and rely on the stuck watch to notice, which is the right trade
+//             on maps whose props do not really block. (A behaviour can also declare this per-chart
+//             with `ignore_collision`, and `hunt` relaxes it by side-stepping - see reach_gate_active.)
+// stuck     - the distance-plateau watch that gives up on a mob you have stopped closing on. Off holds
+//             the target no matter what, which is what ranged play wants.
+FLYFF_PRESELECT_ON :: true
+FLYFF_REACH_GATE_ON :: true
+FLYFF_STUCK_ON :: true
+
+// How fast `kill` re-presses its attack key, in milliseconds, press-to-press.
+//
+// This used to be a hardcoded 1.2s - about one swing - on the reasoning that the client keeps swinging
+// on its own and a re-press only needs to recover an interrupted one. That is true for the SWING and
+// false for everything else the key does: pressing attack is also what makes the client path to the
+// target, so a slow cadence is a slow walk-in, and it made the tool's own pressing worse than the
+// in-game macro it was meant to replace. ~10/sec matches a macro.
+//
+// Clamped at use to no less than KEY_HOLD_NS (the 45ms dwell a press needs to be sampled at all), so a
+// silly value cannot turn the cadence into a permanently held key.
+FLYFF_ATTACK_RATE_MS :: 100
 
 // --- Priority ladder (see tc_pick_one) -------------------------------------------------------------
 // The pick cascade is an ordered ladder: each rung answers "is there a mob I should take before even
-// considering the next rung". These three switch the top rungs off individually, so the whole targeting
-// policy is inspectable and tunable instead of being implied by hardcoded gates. Rung order:
+// considering the next rung". Rung order:
 //   1 aggro  - it is coming for ME (m_idDest == my objid), any distance
 //   2 melee  - within melee_range of me ("on top of us")
-//   3 avoid  - one-shot post-stuck steer (part of stuck recovery, not separately switchable)
+//   3 avoid  - one-shot post-stuck steer (part of stuck recovery; armed by a jam, spent by the next
+//              pick - NOT a mode, and a caller that pins it on breaks the two rungs under it)
 //   4 pocket - within attack_range, ranked nearest-to-last-kill (pack stickiness)
-//   5/6      - cluster + density detour (owned by `density on|off`)
+//   5/6      - cluster + density detour (owned by `density on|off`, off by default)
 //   7 nearest- the always-on fallback
-FLYFF_AGGRO_FIRST_ON :: true // rung 1: a mob that is chasing/attacking us outranks everything
-FLYFF_MELEE_FIRST_ON :: true // rung 2: a mob on top of us outranks the pack-stickiness ranking
-FLYFF_POCKET_ON :: true      // rung 4: in-attack_range pack stickiness (off = fall straight to density/nearest)
+// Only rungs 5/6 have a switch. Rungs 1/2/4 were briefly switchable via a `priority` command with
+// aggro_first_on / melee_first_on / pocket_on config keys; all of that is gone and they are
+// unconditional now.
 FLYFF_SFX_ON :: true
 FLYFF_FX_LASER_ON :: true
+// How loud the "+penya" sound is (0..1). A supplied sample is far more likely to be the wrong loudness
+// than the 230ms blip it replaced, and `sfx off` is a blunt answer to "a bit much". Only this sound
+// reads it: the kill zap is synthesized at a level that was chosen against it.
+FLYFF_SFX_VOLUME :: f32(0.8)
 
 // Radar player-path trail (display-only juice; layout is the single source of truth, like sfx/fxlaser).
 // Off by default - a subtle fading breadcrumb behind the player dot. Two knobs: trail_len is how far
 // back (world units) crumbs are kept, trail_fade is the opacity falloff exponent (1 = linear, >1 fades
 // faster near the player, <1 stays visible further out). Peak opacity is a fixed const (TRAIL_MAX_A).
+FLYFF_ROUTE_OVERLAY_ON :: false // the behaviour's route at full strength (it is drawn faintly regardless)
 FLYFF_TRAIL_ON :: false      // radar player-path trail (off by default; subtle, fades over distance)
 FLYFF_TRAIL_LEN :: f32(60.0) // trail length: crumbs kept up to this many world units back
 FLYFF_TRAIL_FADE :: f32(1.0) // fade exponent: >1 fades faster near the player, <1 stays visible further
 // Global multiplier on the alert border's opacity (see alert.odin). The one knob for "this is too much
 // for me" that does not mean editing every chart that raises one; 0 hides the border but keeps the banner.
 FLYFF_ALERT_SCALE :: f32(1.0)
+
+// The bottom-left farm-statistics widget (see stats.odin / gui_stats.odin). ON by default, unlike
+// every other display toggle here: it is not a diagnostic overlay, it is the kill counter and rate
+// line the raygui panel used to draw unconditionally, and the imgui rebuild dropping it is the whole
+// reason this exists. `stats off` for a clean map.
+FLYFF_STATS_ON :: true
 
 // Radar terrain hillshade (display-only relief; colourless, off by default). hillshade_z is the vertical
 // exaggeration (higher = more dramatic slopes); hillshade_light is the light azimuth in degrees CW from
@@ -196,32 +253,9 @@ FLYFF_UI_SCALE :: f32(1.0)
 UI_SCALE_MIN :: f32(0.6)
 UI_SCALE_MAX :: f32(3.0)
 
-// Look-alive tuning (see autofarm.odin lookalive_* + the "look-alive" section in the radar Options
-// panel). All persisted to flyff.cfg and editable live via 'lookalive hold|jump|chance' or 'set'.
-// Durations are in SECONDS (converted to ns per event by la_secs_ns); jump_chance is a 0-100 percent.
-//   la_hold_min/max  - the post-kill hesitation window before locking the next target (delayed lock-on).
-//   la_jump_min/max  - the interval between travel-jump attempts while walking to a target.
-//   la_jump_chance   - per-window odds a scheduled travel-jump actually fires (<100 => sporadic, human).
-// Each of the four sub-behaviors also has its own on/off enable (la_*_on) so they toggle independently
-// under the master lookalive_on. step/max-range are the walk-first "approach" behaviors (they drive the
-// character via moveto, so they're inert until 'findmove' is set - see moveto_configured):
-//   la_step_on       - single perpendicular-offset detour waypoint before locking (chance-gated).
-//   la_step_chance   - percent odds any given advance takes that single detour (<100 => sporadic).
-//   la_step_spread   - max perpendicular offset (world units) applied to a step/approach waypoint.
-//   la_maxrange_on   - shrinking-hops approach for far spawns instead of a straight beeline.
-//   la_max_range     - "too far to beeline" distance: hop toward the target until inside this, then lock.
-FLYFF_LA_HOLD_MIN :: f32(0.8)  // s
-FLYFF_LA_HOLD_MAX :: f32(3.0)  // s
-FLYFF_LA_JUMP_MIN :: f32(4.0)  // s
-FLYFF_LA_JUMP_MAX :: f32(12.0) // s
-FLYFF_LA_JUMP_CHANCE :: 65     // percent (0-100)
-FLYFF_LA_HESITATE_ON :: true   // hesitation sub-feature enabled
-FLYFF_LA_JUMP_ON :: true       // travel-jump sub-feature enabled
-FLYFF_LA_STEP_ON :: true       // intermediate-step sub-feature enabled (needs findmove)
-FLYFF_LA_MAXRANGE_ON :: true   // max-range approach sub-feature enabled (needs findmove)
-FLYFF_LA_STEP_CHANCE :: 40     // percent (0-100): odds an advance takes a single detour step
+// Max perpendicular offset (world units) applied to a walk-in waypoint, so an approach path is not
+// machine-straight. Used by lookalive_step_point, which every `kill` approach hop goes through.
 FLYFF_LA_STEP_SPREAD :: f32(8.0)   // world units: max perpendicular waypoint offset
-FLYFF_LA_MAX_RANGE :: f32(40.0)    // world units: beyond this, approach in shrinking hops
 
 // Static CObj* CWorld::m_aobjCull[] - the render on-screen display array (World.cpp:69). The object
 // reach test reads this (fast, ~on-screen count) instead of scanning all of memory for CObj. Found by
@@ -253,6 +287,21 @@ FLYFF_COLL_TYPE_OFF :: 0x104
 // prologue bytes before every call. Re-find after a patch (string "CWorld::IntersectObjLine" ->
 // codescan -> func prologue). 0 => disabled.
 FLYFF_INTERSECTOBJLINE_RVA :: 0x44AA10
+
+// CWndBase prefix (see window.odin for the derivation and the live confirmation). Every one of these
+// is declared before the first #ifdef in the class, so they do not move with build flags. The root
+// pointer and the two vtable slots DO move per build, so they start unpinned and findwnd fills them.
+FLYFF_WNDROOT_RVA :: 0x0
+FLYFF_WND_NOTIFY_SLOT :: 0 // derived; the source predicts 43
+FLYFF_WND_COMMAND_SLOT :: 0 // derived; the source predicts 44
+FLYFF_WND_PARENT_OFF :: 0x18
+FLYFF_WND_CHILDREN_OFF :: 0x20
+FLYFF_WND_ID_OFF :: 0x30
+FLYFF_WND_VISIBLE_OFF :: 0x34
+FLYFF_WND_STYLE_OFF :: 0x40
+FLYFF_WND_TITLE_OFF :: 0x4C
+FLYFF_WND_RECT_OFF :: 0x78
+FLYFF_WND_PUSH_OFF :: 0x08
 
 // Character control - `moveto` (field-write) + `jump` (client-call). See move.odin / remotecall.odin.
 //
@@ -383,6 +432,8 @@ Flyff_Layout :: struct {
   name_off:          i64,
   hp_off:            i64,
   penya_off:         i64,
+  murderer_off:      i64, // CMover::m_idMurderer on a corpse - exact kill credit (findmurderer)
+  idplayer_off:      i64, // CMover::m_idPlayer on our player - what m_idMurderer is compared against
   petid_off:         i64, // CMover::m_dwPetId - != NULL_ID means a system pet is summoned
   inv_off:           i64,
   item_stride:       i64,
@@ -404,43 +455,34 @@ Flyff_Layout :: struct {
   attack_range:      f32,
   radar_range:       f32, // radar display: mob-dot gather/draw radius (world units); slider in Options
   density_weight:    f32, // retired (pre-rework continuous weight); kept so old cfgs parse + migrate
-  density_on:        bool,
+  density_on:        bool, // MASTER enable for the cluster/density rungs; off = the plain cascade
   density_min_gain:  int,
   density_max_detour: f32,
-  density_hue_on:    bool, // radar display: colour monster dots by local pack size (no picker effect)
-  preselect_on:      bool, // cfg mirror of Session.preselect_on (see FLYFF_PRESELECT_ON note)
-  lookalive_on:      bool, // cfg mirror of Session.lookalive_on
-  la_hold_min:       f32,  // look-alive: min post-kill hesitation before locking the next target (seconds)
-  la_hold_max:       f32,  // look-alive: max post-kill hesitation (seconds)
-  la_jump_min:       f32,  // look-alive: min interval between travel-jump attempts (seconds)
-  la_jump_max:       f32,  // look-alive: max travel-jump interval (seconds)
-  la_jump_chance:    int,  // look-alive: percent chance (0-100) a scheduled travel-jump fires
-  la_hesitate_on:    bool, // look-alive: hesitation sub-feature enable
-  la_jump_on:        bool, // look-alive: travel-jump sub-feature enable
-  la_step_on:        bool, // look-alive: intermediate-step sub-feature enable (needs findmove)
-  la_maxrange_on:    bool, // look-alive: max-range shrinking-hops approach enable (needs findmove)
-  la_step_chance:    int,  // look-alive: percent chance (0-100) an advance takes a single detour step
+  mob_tint:          Radar_Mob_Tint, // radar display: what the monster dots are coloured BY (no picker effect)
+  hold_on:           bool, // the hold-region / gather overlay (leash.odin); also arms the spawn store
+  // cfg mirrors of the Session farm toggles (see the FLYFF_* block above for what each one does).
+  preselect_on:      bool,
+  reach_gate_on:     bool,
+  stuck_on:          bool,
+  attack_rate_ms:    int, // `kill` attack-key cadence, press-to-press milliseconds
   la_step_spread:    f32,  // look-alive: max perpendicular waypoint offset (world units)
-  la_max_range:      f32,  // look-alive: beyond this distance, approach in shrinking hops (world units)
-  reach_gate_on:     bool, // cfg mirror of Session.reach_gate_on
   // cfg mirror of Session.bgkeys_on. Defaults ON, which is safe because it is INERT until activeflag_rva is
   // pinned: with no RVA there is nothing to write. Once you HAVE pinned it, "movement keys work" is the
   // state you were after, and needing to type 'bgkeys on' every session reads as the feature being broken.
   bgkeys_on:         bool,
-  hunt_on:           bool, // cfg mirror of Session.hunt_on (commit-to-one-target hunt mode)
-  combat_watch_on:   bool, // cfg mirror of Session.combat_watch_on (hold the drop-fallbacks while HP falls)
-  combat_grace:      f32,  // seconds since the target's last HP drop that still count as "in a fight"
-  auto_stuck_on:     bool, // cfg mirror of Session.auto_stuck_on (stuck-plateau detection enable)
-  aggro_first_on:    bool, // cfg mirror of Session.aggro_first_on (ladder rung 1: mobs coming for us)
-  melee_first_on:    bool, // cfg mirror of Session.melee_first_on (ladder rung 2: mobs on top of us)
   melee_range:       f32,  // rung 2 radius in world units (was the compiled-in MELEE_RANGE)
-  pocket_on:         bool, // cfg mirror of Session.pocket_on (ladder rung 4: in-range pack stickiness)
-  sfx_on:            bool, // radar sound effects (penya chime + kill zap)
+  sfx_on:            bool, // radar sound effects (penya sound + kill zap)
+  sfx_volume:        f32,  // level of the "+penya" sound, 0..1 (`set sfx_volume`)
   fx_laser_on:       bool, // radar kill laser-beam effect
+  // Radar display: the OPEN OR RUNNING BEHAVIOUR'S route at full strength. It is drawn faintly either
+  // way - where the bot walks is worth seeing while you farm - so this is a brightness, not a
+  // visibility. See radar_draw_waypoints / Waypoint_Draw.
+  route_overlay_on:  bool,
   trail_on:          bool, // radar display: fading player-path trail
   trail_len:         f32,  // player-path trail length (world units)
   trail_fade:        f32,  // player-path trail fade exponent (how fast opacity falls off)
   alert_scale:       f32,  // multiplier on the alert border's opacity (0 = banner only, no border)
+  stats_on:          bool, // bottom-left farm-statistics widget (kills + penya, totals and per-minute)
   hillshade_on:      bool, // radar display: colourless terrain shaded-relief backdrop
   hillshade_z:       f32,  // hillshade vertical exaggeration (relief depth)
   hillshade_light:   f32,  // hillshade light azimuth (degrees CW from north; 315 = NW)
@@ -461,9 +503,30 @@ Flyff_Layout :: struct {
   // RVA of CNeuz::m_bActiveNeuz inside g_Neuz - the flag gating the client's own input pass. Pinned by
   // findactive (a differential scan across a focus change); 0 = not pinned, so bgkeys stays inert.
   activeflag_rva:    uintptr,
+  // The client's UI object tree (window.odin). wndroot_rva is the static CWndBase::m_pWndRoot slot;
+  // the two slot indices are vtable positions, not byte offsets. All pinned by findwnd; 0 = not
+  // pinned, so `wnd` refuses. The prefix offsets have defaults that are correct for every build seen
+  // so far - findwnd re-derives parent/children if a future one disagrees.
+  wndroot_rva:       uintptr,
+  wnd_notify_slot:   i64, // CWndBase::OnChildNotify
+  wnd_command_slot:  i64, // CWndBase::OnCommand
+  wnd_frame_slot:    i64, // a CWndBase virtual the client calls once per frame - the trampoline's hook
+  wnd_parent_off:    i64,
+  wnd_children_off:  i64,
+  wnd_id_off:        i64,
+  wnd_visible_off:   i64,
+  wnd_style_off:     i64,
+  wnd_title_off:     i64,
+  wnd_rect_off:      i64,
+  wnd_push_off:      i64,
   destpos_off:       i64,
   iddest_off:        i64,
   forward_off:       i64,
+  // CMover.m_dwTypeFlag - only OBJTYPE_FLYING is read off it, to tell the leash tracker whether a
+  // monster's spawn tether is 150 or 210. DERIVED from iddest_off (see leash_typeflag_off) rather
+  // than found, because it is a fixed 7 fields ahead of m_idDest with nothing #ifdef'd in between;
+  // this slot exists so `set typeflag_off` can override the derivation if a build ever moves it.
+  typeflag_off:      i64,
   dplay_destpos_off: i64,
   sendsnapshot_rva:  uintptr,
   sendplayermoved_rva: uintptr,
@@ -521,6 +584,8 @@ flyff_layout_default :: proc() -> Flyff_Layout {
     name_off          = FLYFF_NAME_OFF,
     hp_off            = FLYFF_HP_OFF,
     penya_off         = FLYFF_PENYA_OFF,
+    murderer_off      = FLYFF_MURDERER_OFF,
+    idplayer_off      = FLYFF_IDPLAYER_OFF,
     petid_off         = FLYFF_PETID_OFF,
     inv_off           = FLYFF_INV_OFF,
     item_stride       = FLYFF_ITEM_STRIDE,
@@ -543,39 +608,26 @@ flyff_layout_default :: proc() -> Flyff_Layout {
     radar_range       = FLYFF_RADAR_RANGE,
     density_weight    = FLYFF_DENSITY_WEIGHT,
     density_on        = FLYFF_DENSITY_ON,
+    preselect_on      = FLYFF_PRESELECT_ON,
+    reach_gate_on     = FLYFF_REACH_GATE_ON,
+    stuck_on          = FLYFF_STUCK_ON,
+    attack_rate_ms    = FLYFF_ATTACK_RATE_MS,
     density_min_gain  = FLYFF_DENSITY_MIN_GAIN,
     density_max_detour = FLYFF_DENSITY_MAX_DETOUR,
-    density_hue_on    = FLYFF_DENSITY_HUE_ON,
-    preselect_on      = FLYFF_PRESELECT_ON,
-    lookalive_on      = FLYFF_LOOKALIVE_ON,
-    la_hold_min       = FLYFF_LA_HOLD_MIN,
-    la_hold_max       = FLYFF_LA_HOLD_MAX,
-    la_jump_min       = FLYFF_LA_JUMP_MIN,
-    la_jump_max       = FLYFF_LA_JUMP_MAX,
-    la_jump_chance    = FLYFF_LA_JUMP_CHANCE,
-    la_hesitate_on    = FLYFF_LA_HESITATE_ON,
-    la_jump_on        = FLYFF_LA_JUMP_ON,
-    la_step_on        = FLYFF_LA_STEP_ON,
-    la_maxrange_on    = FLYFF_LA_MAXRANGE_ON,
-    la_step_chance    = FLYFF_LA_STEP_CHANCE,
+    mob_tint          = FLYFF_MOB_TINT,
+    hold_on           = FLYFF_HOLD_ON,
     la_step_spread    = FLYFF_LA_STEP_SPREAD,
-    la_max_range      = FLYFF_LA_MAX_RANGE,
-    reach_gate_on     = FLYFF_REACH_GATE_ON,
     bgkeys_on         = true,
-    hunt_on           = FLYFF_HUNT_ON,
-    combat_watch_on   = FLYFF_COMBAT_WATCH_ON,
-    combat_grace      = FLYFF_COMBAT_GRACE,
-    auto_stuck_on     = FLYFF_AUTO_STUCK_ON,
-    aggro_first_on    = FLYFF_AGGRO_FIRST_ON,
-    melee_first_on    = FLYFF_MELEE_FIRST_ON,
     melee_range       = FLYFF_MELEE_RANGE,
-    pocket_on         = FLYFF_POCKET_ON,
     sfx_on            = FLYFF_SFX_ON,
+    sfx_volume        = FLYFF_SFX_VOLUME,
     fx_laser_on       = FLYFF_FX_LASER_ON,
+    route_overlay_on  = FLYFF_ROUTE_OVERLAY_ON,
     trail_on          = FLYFF_TRAIL_ON,
     trail_len         = FLYFF_TRAIL_LEN,
     trail_fade        = FLYFF_TRAIL_FADE,
     alert_scale       = FLYFF_ALERT_SCALE,
+    stats_on          = FLYFF_STATS_ON,
     hillshade_on      = FLYFF_HILLSHADE_ON,
     hillshade_z       = FLYFF_HILLSHADE_Z,
     hillshade_light   = FLYFF_HILLSHADE_LIGHT,
@@ -589,6 +641,18 @@ flyff_layout_default :: proc() -> Flyff_Layout {
     coll_obj3d_off    = FLYFF_COLL_OBJ3D_OFF,
     coll_type_off     = FLYFF_COLL_TYPE_OFF,
     intersectobjline_rva = FLYFF_INTERSECTOBJLINE_RVA,
+    wndroot_rva       = FLYFF_WNDROOT_RVA,
+    wnd_notify_slot   = FLYFF_WND_NOTIFY_SLOT,
+    wnd_command_slot  = FLYFF_WND_COMMAND_SLOT,
+    wnd_frame_slot    = 0, // derived by `wndprobe` - it is measured live, never guessed
+    wnd_parent_off    = FLYFF_WND_PARENT_OFF,
+    wnd_children_off  = FLYFF_WND_CHILDREN_OFF,
+    wnd_id_off        = FLYFF_WND_ID_OFF,
+    wnd_visible_off   = FLYFF_WND_VISIBLE_OFF,
+    wnd_style_off     = FLYFF_WND_STYLE_OFF,
+    wnd_title_off     = FLYFF_WND_TITLE_OFF,
+    wnd_rect_off      = FLYFF_WND_RECT_OFF,
+    wnd_push_off      = FLYFF_WND_PUSH_OFF,
     landobj_off       = FLYFF_LANDOBJ_OFF,
     sendactmsg_rva    = FLYFF_SENDACTMSG_RVA,
     actmover_off      = FLYFF_ACTMOVER_OFF,

@@ -2,7 +2,9 @@ package flyff
 import "../engine"
 
 import "core:fmt"
+import "core:sync"
 import win "core:sys/windows"
+import "core:time"
 
 put32_le :: proc(b: []byte, v: u32) {
   b[0] = byte(v)
@@ -689,3 +691,583 @@ remote_free_dplay_page :: proc(session: ^Session) {
   }
   session.dplay_page = 0
 }
+
+// --- UI: synthesize a button press without the mouse -------------------------------------------
+// A real press fires TWO calls on the control's PARENT, and which one a window listens on varies -
+// CWndButton::OnLButtonUp does OnChildNotify(WNM_CLICKED, id, pButton) (WndControl.cpp:855), while
+// CWndBase::DefWindowProc on WM_LBUTTONUP does OnCommand(id, WM_LBUTTONUP, pButton) (WndBase.cpp:1412).
+// The NPC mover menu is an OnCommand listener; plenty of dialogs are OnChildNotify listeners. So both
+// go in ONE shim, in the client's own order: one injected thread per press, and the result is
+// indistinguishable from a real click.
+//
+// Both are virtual on CWndBase, so the slot indices are fixed for every subclass - including the
+// server-custom windows we have no source for. findwnd derives the indices; nothing here assumes them.
+//
+// WHY THIS DOES NOT USE CreateRemoteThread LIKE EVERY OTHER SHIM IN THIS FILE. It used to, and it took
+// the client down - measured 2026-08-12: the press did its job (the NPC's custom window opened, fully
+// built) and the client died a moment later. The reason is structural, not timing:
+//
+//   - Opening a window runs CWndBase::MakeVertexBuffer, which does m_pVB->Lock() / Unlock() on a D3D9
+//     vertex buffer (WndBase.cpp:743-773). Any window Create / Move / SetWndRect reaches it.
+//   - This client creates its device WITHOUT D3DCREATE_MULTITHREADED - behaviorFlags is only ever one
+//     of SOFTWARE / MIXED / HARDWARE_VERTEXPROCESSING (+PUREDEVICE), d3dapp.cpp:995-1005 - so the
+//     device has no internal locking at all.
+//
+// So our thread touched device resources while the render thread drew with them. Calling it less often
+// does not fix that. This is also exactly why every OTHER injection here has been stable: SendActMsg,
+// SetTarget and SendSnapshot touch game state and the network, never the UI. That is the line -
+// injected threads are fine for state, never for anything that draws.
+//
+// So the press goes through the main-thread trampoline further down instead.
+
+// Is this window's class actually listening on `slot`, or is it still the inherited `return TRUE` stub?
+@(private = "file")
+wnd_slot_is_stub :: proc(session: ^Session, window: uintptr, slot: i64) -> bool {
+  handle := session.proc_info.handle
+  vtable := read_ptr_at(handle, window, engine.Value_Type.U32)
+  if vtable == 0 {
+    return true
+  }
+  fn := read_ptr_at(handle, vtable + uintptr(slot * 4), engine.Value_Type.U32)
+  code: [8]byte
+  if _, ok := engine.read_into(handle, fn, code[:]); !ok {
+    return true
+  }
+  return code == WND_NOTIFY_STUB
+}
+
+// Every read-only guard a call into the client's UI has to pass: the opt-in, the pinned slots, and a
+// parent that is still a live window. Separate from remote_wnd_arm below so that a caller which is
+// going to refuse anyway (because the parent listens on neither channel) refuses BEFORE anything is
+// written to the client. `what` names the caller in the messages.
+@(private = "file")
+remote_wnd_allowed :: proc(session: ^Session, parent: uintptr, what: string) -> bool {
+  if !session.wnd_press_on {
+    fmt.eprintln("driving the client's UI is OFF (default). It works by hooking ONE vtable slot on a live")
+    fmt.eprintln("window so the call runs on the client's own main thread - the image is never written to,")
+    fmt.eprintln("but a running object is, and that is your call to make. `wndpress on` for this session.")
+    fmt.eprintln("Reading the tree (tree/find/info/watch, and `wnd menu` with no id) never writes anything.")
+    return false
+  }
+  L := session.layout
+  if L.wnd_notify_slot == 0 || L.wnd_command_slot == 0 {
+    fmt.eprintfln("%s: the notify vtable slots are not pinned - run `findwnd`.", what)
+    return false
+  }
+  if parent < 0x10000 {
+    fmt.eprintfln("%s: the control has no parent to notify.", what)
+    return false
+  }
+  // The parent must still be a live window with an in-image vtable. A pointer to a freed window is
+  // the dangerous failure here, so this is checked at call time rather than at resolve time.
+  vtable := read_ptr_at(session.proc_info.handle, parent, engine.Value_Type.U32)
+  base := session.proc_info.base
+  if !in_module_range(vtable, base, base + uintptr(session.proc_info.module_size)) {
+    fmt.eprintfln("%s: parent 0x%X has no module vtable (freed or stale) - re-run `wnd tree`.", what, parent)
+    return false
+  }
+  return true
+}
+
+// Put the main-thread hook in place. Everything after this runs on the CLIENT's main thread.
+// CALL_CHILD_WND dispatches the frame slot on every window in the tree, so ANY window can carry the
+// hook - and it deliberately is not the parent being notified, which can be a dialog that the call
+// itself closes.
+//
+// PAIR EVERY ARM WITH A DISARM (remote_wnd_disarm below). The hook used to be installed on the first
+// press and left in place for the rest of the session, which made "the host window is destroyed" a
+// session-long hazard rather than a momentary one - and this server destroys top-level windows around
+// NPC dialogs, exactly when presses are happening. Keeping it armed only for the call itself does not
+// make the host choice unimportant (see wnd_trampoline_host), it makes the exposure milliseconds
+// instead of minutes.
+@(private = "file")
+remote_wnd_arm :: proc(session: ^Session) -> bool {
+  if session.layout.wnd_frame_slot == 0 {
+    fmt.eprintln("no per-frame vtable slot is pinned, so there is nowhere safe to make this call.")
+    fmt.eprintln("Run `wndprobe` once - it measures which slot the client calls per frame and saves it.")
+    return false
+  }
+  host, host_ok := wnd_trampoline_host(session)
+  if !host_ok {
+    fmt.eprintln("the root window has no top-level child to host the hook - is the UI up?")
+    return false
+  }
+  return remote_wnd_trampoline_install(session, host, session.layout.wnd_frame_slot)
+}
+
+// Take the hook back off as soon as the call has been made.
+//
+// Safe to do the instant remote_wnd_main_thread_call returns, even though the client may still be
+// executing inside the stub: the stub tailcalls the original and never re-reads the vptr, and the page
+// it lives on is deliberately never freed. So restoring the pointer cannot pull the ground out from
+// under a call in flight - it only stops the NEXT frame from coming through us.
+@(private = "file")
+remote_wnd_disarm :: proc(session: ^Session) {
+  remote_wnd_trampoline_uninstall(session)
+}
+
+// Fire ONE OnChildNotify on `parent` with a message and pLResult of the caller's choosing. This is the
+// general form of the press's notify half: a button press is (WNM_CLICKED, the control), a list-row
+// selection is (WNM_SELCHANGE, the item that was selected). The transport is identical, and the parent
+// is what reads the child's state back either way.
+remote_wnd_notify :: proc(
+  session: ^Session,
+  parent: uintptr,
+  message: u32,
+  id: u32,
+  lresult: uintptr,
+  what: string,
+) -> bool {
+  if !remote_wnd_allowed(session, parent, what) {
+    return false
+  }
+  slot := session.layout.wnd_notify_slot
+  if wnd_slot_is_stub(session, parent, slot) {
+    fmt.eprintfln("%s: parent 0x%X does not implement OnChildNotify, so it would never", what, parent)
+    fmt.eprintln("  see this - nothing was sent. `wnd info` on the control shows both notify slots.")
+    return false
+  }
+  if !remote_wnd_arm(session) {
+    return false
+  }
+  defer remote_wnd_disarm(session)
+  return remote_wnd_main_thread_call(session, parent, message, id, u32(lresult), slot)
+}
+
+// Deliver a left-button-down TO A CONTROL ITSELF, with a point we choose.
+//
+// Unlike a press, this is not a synthesized notification to a parent - it is the control's own
+// OnLButtonDown, which is where a class that owns a complex selection keeps the code that sets it.
+// That matters for CWndItemCtrl, whose selection is a CDWordArray it allocates: there is no field to
+// write, but its own handler will do the whole job (see wnd_item_select_row).
+//
+// On x86 thiscall the arguments land exactly as the shim already passes them: `this` in ecx, then
+// nFlags and the two halves of the by-value CPoint as three consecutive dwords. So no new transport is
+// needed, only a different slot. nFlags is passed as 0 - CWndItemCtrl never reads it, and a modifier
+// state we did not mean would change what a click does.
+remote_wnd_mouse_button :: proc(session: ^Session, control: uintptr, x, y: i32, slot: i64, what: string) -> bool {
+  if !remote_wnd_allowed(session, control, what) {
+    return false
+  }
+  if session.layout.wnd_frame_slot == 0 {
+    fmt.eprintln("no per-frame vtable slot is pinned - run `wndprobe` once.")
+    return false
+  }
+  if !remote_wnd_arm(session) {
+    return false
+  }
+  defer remote_wnd_disarm(session)
+  return remote_wnd_main_thread_call(session, control, 0, u32(x), u32(y), slot)
+}
+
+// A WHOLE click: down, then up, at the same point - because half a click leaves state behind.
+// CWndItemCtrl::OnLButtonDown sets m_bDrag on every successful pick and only OnLButtonUp clears it,
+// so a down on its own hands the client back in a state no real mouse can produce. If the up fails
+// after the down landed, that is said out loud rather than returned as a quiet false: the selection
+// did happen, and the drag flag is the thing the caller now has to care about.
+remote_wnd_mouse_click :: proc(session: ^Session, control: uintptr, x, y: i32, what: string) -> bool {
+  if !remote_wnd_mouse_button(session, control, x, y, WND_LBUTTONDOWN_SLOT, what) {
+    return false
+  }
+  if !remote_wnd_mouse_button(session, control, x, y, WND_LBUTTONUP_SLOT, what) {
+    fmt.eprintln("  the button-DOWN landed but the button-UP did not.")
+    fmt.eprintln("  The client may still think a drag is in progress - click once in its window to settle it.")
+    return false
+  }
+  return true
+}
+
+remote_wnd_press :: proc(session: ^Session, parent, control: uintptr, id: u32, notify, command: bool) -> bool {
+  if !remote_wnd_allowed(session, parent, "wnd click") {
+    return false
+  }
+  if control < 0x10000 {
+    fmt.eprintln("wnd click: the control has no parent to notify.")
+    return false
+  }
+  L := session.layout
+  do_notify := notify && !wnd_slot_is_stub(session, parent, L.wnd_notify_slot)
+  do_command := command && !wnd_slot_is_stub(session, parent, L.wnd_command_slot)
+  if !do_notify && !do_command {
+    fmt.eprintfln("wnd click: parent 0x%X implements neither OnChildNotify nor OnCommand -", parent)
+    fmt.eprintln("  pressing it would do nothing, so nothing was sent. `wnd info` shows both slots.")
+    return false
+  }
+  // ONE CHANNEL WHEN BOTH EXIST, AND IT COST TWO CLIENTS TO LEARN WHY.
+  //
+  // A real click runs both notifications inside ONE DefWindowProc, in a single frame: CWndButton::
+  // OnLButtonUp calls the parent's OnChildNotify, and DefWindowProc then calls OnCommand right after
+  // it (WndBase.cpp:1409-1412). We cannot do that. remote_wnd_main_thread_call queues a request and
+  // waits for the hooked per-frame slot to run it, so our two calls land on DIFFERENT FRAMES.
+  //
+  // For any button that destroys its own window - a confirm - the gap is fatal. Frame N runs the
+  // handler, which does the work and tears the dialog down. Frame N+1 then calls OnCommand on freed
+  // memory. Measured twice on CWndRarityMultiExtraction ("Fast Weapon Dust"): all four replay steps
+  // ran, the dialog closed, the client died a moment later, and its log ends on a flood of
+  // "GetDlgItem : nID=889 not Found." - a window being driven after its contents were gone. The
+  // buttons that destroy nothing ("From bags") took the same double-send without complaint.
+  //
+  // So when the parent answers on both, send only OnChildNotify: it is the one CWndButton itself
+  // raises, and it runs FIRST in the real order. OnCommand stays the fallback for a parent that
+  // implements only that - which is exactly the NPC mover menu, and `wnd menu` asks for it by name.
+  // The cost of being wrong this way is a press that does nothing, and --command-only says otherwise.
+  if do_notify && do_command {
+    do_command = false
+  }
+  if !remote_wnd_arm(session) {
+    return false
+  }
+  // Both channels are one press, so they share one arm/disarm rather than re-hooking between them.
+  defer remote_wnd_disarm(session)
+  if do_notify {
+    // OnChildNotify(message = WNM_CLICKED, nID = id, pLResult = the control)
+    if !remote_wnd_main_thread_call(session, parent, WNM_CLICKED, id, u32(control), L.wnd_notify_slot) {
+      return false
+    }
+  }
+  if do_command {
+    // OnCommand(nID = id, dwMessage = WM_LBUTTONUP, pWndBase = the control)
+    if !remote_wnd_main_thread_call(session, parent, id, WM_LBUTTONUP, u32(control), L.wnd_command_slot) {
+      return false
+    }
+  }
+  return true
+}
+
+// ============================================================================
+// The main-thread trampoline
+// ============================================================================
+//
+// The fix for the crash above: stop calling UI code on our own thread and get the CLIENT's main thread
+// to make the call for us, at a point of its own choosing.
+//
+// There is no channel for that in the client as shipped - CNeuzApp::MsgProc only handles WM_KEYDOWN and
+// WM_CLOSE, and CWndBase::PostMessage's queue nodes are safe_delete'd by the drain, so they would have
+// to come from the client's own heap. So we make one: hook a single vtable slot that the main thread
+// calls every frame, and have the hook run whatever we have queued.
+//
+// The hook does NOT touch the image. We copy the class vtable into our own page, redirect one slot in
+// the COPY, and write the copy's address into the object's vptr field - one aligned 4-byte write, in
+// the heap. Nothing in .text or .rdata changes, so an image checksum still passes.
+//
+//   object +0x00  vptr ------> [our page]  -0x04 RTTI locator (copied: dynamic_cast/typeid read it)
+//                                          +0x00 slot 0 ... unchanged ...
+//                                          +N*4  slot N   -> our stub
+//                                          ...   unchanged ...
+//
+// The stub is entered as the original method, checks a request flag, makes the queued call if one is
+// pending, then TAILCALLS the original through the untouched vtable - so the client's own behaviour is
+// bit-identical whether or not anything is queued.
+//
+// WHICH slot is measured, never guessed: `wndprobe` installs a counting stub on every slot for a few
+// hundred milliseconds and reports which ones actually fire per frame. CWndBase::Process is the
+// expected answer (CALL_CHILD_WND at WndBase.cpp:12 dispatches it through a CWndBase*, once per frame
+// per window), but the probe confirms the property we need rather than trusting a header.
+//
+// The page is NEVER freed. The client can be executing inside a stub at any instant, and leaving it
+// mapped means a memscan that dies without uninstalling still leaves a working client.
+
+WND_TRAMPOLINE_PAGE_LEN :: 0x1000
+WND_VTABLE_COPY_SLOTS :: 256 // generous - the copy must cover every slot the class can dispatch
+
+// Control block, at the head of the page.
+TRAMPOLINE_REQUEST :: 0x00 // 0 = idle, 1 = a call is queued. Written LAST, so the stub never sees half a request.
+TRAMPOLINE_THIS :: 0x04
+TRAMPOLINE_ARG1 :: 0x08
+TRAMPOLINE_ARG2 :: 0x0C
+TRAMPOLINE_ARG3 :: 0x10
+TRAMPOLINE_SLOT_BYTES :: 0x14 // the callee's slot index * 4
+TRAMPOLINE_DONE :: 0x18 // bumped after each completed call - how we know it ran
+TRAMPOLINE_COUNTERS :: 0x40 // WND_VTABLE_SLOTS u32 hit counters (probe only)
+TRAMPOLINE_ACTION :: 0x180 // the action stub
+TRAMPOLINE_PROBES :: 0x200 // WND_VTABLE_SLOTS probe stubs, 12 bytes each
+TRAMPOLINE_PROBE_STUB :: 12
+TRAMPOLINE_VTABLE :: 0x600 // RTTI locator lands here; slot 0 at +4
+
+// Package-level, unlike its neighbours: `wnd select` writes a control's selection fields with it, and a
+// 4-byte aligned poke is a primitive rather than anything to do with remote calls.
+write_u32_at :: proc(handle: win.HANDLE, addr: uintptr, v: u32) -> bool {
+  b: [4]byte
+  put32_le(b[:], v)
+  written: uint
+  return win.WriteProcessMemory(handle, rawptr(addr), raw_data(b[:]), 4, &written) != win.FALSE && written == 4
+}
+
+@(private = "file")
+write_bytes_at :: proc(handle: win.HANDLE, addr: uintptr, b: []byte) -> bool {
+  written: uint
+  return(
+    win.WriteProcessMemory(handle, rawptr(addr), raw_data(b), uint(len(b)), &written) != win.FALSE &&
+    written == uint(len(b)) \
+  )
+}
+
+// One probe stub: bump a counter, then jump through the UNTOUCHED original vtable. `inc [mem]` clobbers
+// only EFLAGS, which nothing carries across a call, so this is register-transparent - the hooked method
+// cannot tell it ran.
+@(private = "file")
+emit_probe_stub :: proc(buf: []byte, at: int, counter, original_slot: u32) -> int {
+  c := at
+  buf[c] = 0xFF;buf[c + 1] = 0x05;put32_le(buf[c + 2:], counter);c += 6 // inc dword [counter]
+  buf[c] = 0xFF;buf[c + 1] = 0x25;put32_le(buf[c + 2:], original_slot);c += 6 // jmp dword [orig vtable slot]
+  return c
+}
+
+// The action stub. Entered as the hooked method, so it must leave every register and the stack exactly
+// as it found them before tailcalling the original.
+@(private = "file")
+emit_action_stub :: proc(buf: []byte, at: int, page, original_slot: u32) -> int {
+  c := at
+  buf[c] = 0x60;c += 1 // pushad
+  buf[c] = 0x9C;c += 1 // pushfd
+  buf[c] = 0xA1;put32_le(buf[c + 1:], page + TRAMPOLINE_REQUEST);c += 5 // mov eax, [request]
+  buf[c] = 0x85;buf[c + 1] = 0xC0;c += 2 // test eax, eax
+  jump_at := c
+  buf[c] = 0x74;buf[c + 1] = 0;c += 2 // jz skip (patched once the body length is known)
+
+  // Clear the request BEFORE making the call. If the call faults, it faults once - a stub that cleared
+  // afterwards would re-run the same crashing call every single frame.
+  buf[c] = 0xC7;buf[c + 1] = 0x05;put32_le(buf[c + 2:], page + TRAMPOLINE_REQUEST);put32_le(buf[c + 6:], 0);c += 10
+  buf[c] = 0x8B;buf[c + 1] = 0x0D;put32_le(buf[c + 2:], page + TRAMPOLINE_THIS);c += 6 // mov ecx, [this]
+  for arg in ([3]u32{TRAMPOLINE_ARG3, TRAMPOLINE_ARG2, TRAMPOLINE_ARG1}) { // right-to-left
+    buf[c] = 0xFF;buf[c + 1] = 0x35;put32_le(buf[c + 2:], page + arg);c += 6 // push dword [arg]
+  }
+  buf[c] = 0x8B;buf[c + 1] = 0x01;c += 2 // mov eax, [ecx]  (the callee's vtable)
+  buf[c] = 0x03;buf[c + 1] = 0x05;put32_le(buf[c + 2:], page + TRAMPOLINE_SLOT_BYTES);c += 6 // add eax, [slot*4]
+  buf[c] = 0xFF;buf[c + 1] = 0x10;c += 2 // call dword [eax]
+  buf[c] = 0xFF;buf[c + 1] = 0x05;put32_le(buf[c + 2:], page + TRAMPOLINE_DONE);c += 6 // inc dword [done]
+
+  buf[jump_at + 1] = byte(c - (jump_at + 2)) // skip:
+  buf[c] = 0x9D;c += 1 // popfd
+  buf[c] = 0x61;c += 1 // popad  (restores ecx = the hooked object, for the tailcall)
+  buf[c] = 0xFF;buf[c + 1] = 0x25;put32_le(buf[c + 2:], original_slot);c += 6 // jmp dword [orig vtable slot]
+  return c
+}
+
+@(private = "file")
+trampoline_page :: proc(session: ^Session) -> (uintptr, bool) {
+  if session.wnd_trampoline_page != 0 {
+    return session.wnd_trampoline_page, true
+  }
+  page := win.VirtualAllocEx(
+    session.proc_info.handle,
+    nil,
+    WND_TRAMPOLINE_PAGE_LEN,
+    win.MEM_COMMIT | win.MEM_RESERVE,
+    win.PAGE_EXECUTE_READWRITE,
+  )
+  if page == nil {
+    fmt.eprintfln("VirtualAllocEx (wnd trampoline) failed (error %d)", win.GetLastError())
+    return 0, false
+  }
+  session.wnd_trampoline_page = uintptr(page)
+  return session.wnd_trampoline_page, true
+}
+
+// Stage the page for `window`: zero the control block, copy the class vtable in, and emit stubs. Does
+// NOT arm anything - the vptr write is separate and is the only step that changes the client.
+@(private = "file")
+trampoline_stage :: proc(
+  session: ^Session,
+  window: uintptr,
+  probe: bool,
+  hook_slot: i64,
+) -> (
+  page: uintptr,
+  original_vtable: uintptr,
+  ok: bool,
+) {
+  handle := session.proc_info.handle
+  base := session.proc_info.base
+  mod_end := base + uintptr(session.proc_info.module_size)
+
+  original_vtable = read_ptr_at(handle, window, engine.Value_Type.U32)
+  if !in_module_range(original_vtable, base, mod_end) {
+    fmt.eprintfln("0x%X has no module vtable - it is not a live window.", window)
+    return
+  }
+  page = trampoline_page(session) or_return
+
+  // The RTTI Complete Object Locator lives at vtable[-1]; dynamic_cast and typeid read it, so it has to
+  // come along or a cast on this object would read our stub bytes as a type descriptor.
+  // read_into_partial, not _tail: we want the valid PREFIX starting at the RTTI locator, and its return
+  // is a byte count (the _tail variant returns the index where a valid tail begins, where 0 means the
+  // whole range was fine - the opposite reading).
+  //
+  // A short read here is SAFE, not a truncation: it only stops at an unmapped page, and a vtable cannot
+  // extend into memory the client itself could not dispatch through. So whatever we get always covers
+  // the whole real table, and the slots past it are dead either way.
+  span := make([]byte, 4 + WND_VTABLE_COPY_SLOTS * 4, context.temp_allocator)
+  got := engine.read_into_partial(handle, original_vtable - 4, span)
+  if got < 4 + uint(WND_VTABLE_SLOTS) * 4 {
+    fmt.eprintfln("could only read %d bytes of the vtable at 0x%X - refusing to copy a partial one.", got, original_vtable)
+    return
+  }
+
+  buf: [WND_TRAMPOLINE_PAGE_LEN]byte // zeroed: clears the control block and every counter
+  copy(buf[TRAMPOLINE_VTABLE:], span[:got])
+
+  if probe {
+    for slot in 0 ..< WND_VTABLE_SLOTS {
+      at := TRAMPOLINE_PROBES + slot * TRAMPOLINE_PROBE_STUB
+      emit_probe_stub(
+        buf[:],
+        at,
+        u32(page + TRAMPOLINE_COUNTERS + uintptr(slot * 4)),
+        u32(original_vtable + uintptr(slot * 4)),
+      )
+      put32_le(buf[TRAMPOLINE_VTABLE + 4 + slot * 4:], u32(page + uintptr(at)))
+    }
+  } else {
+    emit_action_stub(buf[:], TRAMPOLINE_ACTION, u32(page), u32(original_vtable + uintptr(hook_slot * 4)))
+    put32_le(buf[TRAMPOLINE_VTABLE + 4 + int(hook_slot) * 4:], u32(page + TRAMPOLINE_ACTION))
+  }
+  if !write_bytes_at(handle, page, buf[:]) {
+    fmt.eprintfln("WriteProcessMemory (wnd trampoline page) failed (error %d)", win.GetLastError())
+    return
+  }
+  ok = true
+  return
+}
+
+// Where slot 0 of our copied vtable lives inside the client.
+@(private = "file")
+trampoline_copied_vtable :: proc(page: uintptr) -> uintptr {
+  return page + TRAMPOLINE_VTABLE + 4
+}
+
+// Arm the hook: point the object's vptr at our copy. One aligned 4-byte write - the client either sees
+// the old table or the new one, never a mixture.
+@(private = "file")
+trampoline_arm :: proc(session: ^Session, window: uintptr, page: uintptr) -> bool {
+  return write_u32_at(session.proc_info.handle, window, u32(trampoline_copied_vtable(page)))
+}
+
+// Install the trampoline on `window`, hooking `slot`. Idempotent for the same window+slot.
+remote_wnd_trampoline_install :: proc(session: ^Session, window: uintptr, slot: i64) -> bool {
+  if session.wnd_trampoline_window == window {
+    return true
+  }
+  if session.wnd_trampoline_window != 0 {
+    remote_wnd_trampoline_uninstall(session)
+  }
+  if slot <= 0 || slot >= WND_VTABLE_SLOTS {
+    fmt.eprintln("no per-frame vtable slot is pinned - run `wndprobe`.")
+    return false
+  }
+  page, original_vtable, ok := trampoline_stage(session, window, false, slot)
+  if !ok {
+    return false
+  }
+  if !trampoline_arm(session, window, page) {
+    fmt.eprintfln("could not write the vptr of 0x%X (error %d)", window, win.GetLastError())
+    return false
+  }
+  session.wnd_trampoline_window = window
+  session.wnd_trampoline_vtable = original_vtable
+  return true
+}
+
+// Restore the hooked object's own vtable. The PAGE is deliberately kept mapped forever - the client may
+// be inside a stub right now, and a freed page would be an instant crash.
+remote_wnd_trampoline_uninstall :: proc(session: ^Session) {
+  if session.wnd_trampoline_window == 0 {
+    return
+  }
+  if session.attached && session.wnd_trampoline_vtable != 0 {
+    // Only restore if the object still carries OUR vtable. If the window was destroyed and its memory
+    // recycled, that slot now belongs to something else, and writing a stale vtable pointer into an
+    // unrelated object is far worse than leaving the hook in place.
+    handle := session.proc_info.handle
+    if read_ptr_at(handle, session.wnd_trampoline_window, engine.Value_Type.U32) ==
+       trampoline_copied_vtable(session.wnd_trampoline_page) {
+      write_u32_at(handle, session.wnd_trampoline_window, u32(session.wnd_trampoline_vtable))
+    }
+  }
+  session.wnd_trampoline_window = 0
+  session.wnd_trampoline_vtable = 0
+}
+
+// Hook every slot with a counting stub for `millis`, then restore and report the hit counts. This is
+// how the per-frame slot is found: it measures the property we actually need instead of naming a method.
+remote_wnd_probe_slots :: proc(
+  session: ^Session,
+  window: uintptr,
+  millis: int,
+) -> (
+  counts: [WND_VTABLE_SLOTS]u32,
+  ok: bool,
+) {
+  if session.wnd_trampoline_window != 0 {
+    remote_wnd_trampoline_uninstall(session)
+  }
+  page, original_vtable, staged := trampoline_stage(session, window, true, 0)
+  if !staged {
+    return
+  }
+  if !trampoline_arm(session, window, page) {
+    fmt.eprintfln("could not write the vptr of 0x%X (error %d)", window, win.GetLastError())
+    return
+  }
+  // Let the client run while we hold nothing - the watcher and an open radar keep working.
+  sync.mutex_unlock(&session.exec_mutex)
+  time.sleep(time.Duration(millis) * time.Millisecond)
+  sync.mutex_lock(&session.exec_mutex)
+
+  raw := make([]byte, WND_VTABLE_SLOTS * 4, context.temp_allocator)
+  read_ok := false
+  if _, rok := engine.read_into(session.proc_info.handle, page + TRAMPOLINE_COUNTERS, raw); rok {
+    for slot in 0 ..< WND_VTABLE_SLOTS {
+      counts[slot] = rd_u32le(raw, slot * 4)
+    }
+    read_ok = true
+  }
+  // Same guard as the uninstall: only give the vtable back if the object still carries ours. If it was
+  // destroyed during the probe, that memory belongs to something else now.
+  if read_ptr_at(session.proc_info.handle, window, engine.Value_Type.U32) == trampoline_copied_vtable(page) {
+    write_u32_at(session.proc_info.handle, window, u32(original_vtable))
+  } else {
+    fmt.eprintln("warning: the probed window was replaced while hooked - its vtable was left alone.")
+  }
+  ok = read_ok
+  return
+}
+
+// Queue a call for the client's main thread and wait for the stub to report it done.
+remote_wnd_main_thread_call :: proc(session: ^Session, this: uintptr, arg1, arg2, arg3: u32, slot: i64) -> bool {
+  handle := session.proc_info.handle
+  page := session.wnd_trampoline_page
+  if page == 0 || session.wnd_trampoline_window == 0 {
+    fmt.eprintln("the main-thread trampoline is not installed.")
+    return false
+  }
+  before, _ := read_u32_at(handle, page + TRAMPOLINE_DONE)
+  write_u32_at(handle, page + TRAMPOLINE_THIS, u32(this))
+  write_u32_at(handle, page + TRAMPOLINE_ARG1, arg1)
+  write_u32_at(handle, page + TRAMPOLINE_ARG2, arg2)
+  write_u32_at(handle, page + TRAMPOLINE_ARG3, arg3)
+  write_u32_at(handle, page + TRAMPOLINE_SLOT_BYTES, u32(slot * 4))
+  // Last, and on its own: this is what makes the request visible to the stub.
+  if !write_u32_at(handle, page + TRAMPOLINE_REQUEST, 1) {
+    fmt.eprintfln("could not queue the call (error %d)", win.GetLastError())
+    return false
+  }
+
+  // Wait for a frame to pick it up. Released lock, so the client is free to run.
+  for attempt in 0 ..< 100 {
+    sync.mutex_unlock(&session.exec_mutex)
+    time.sleep(20 * time.Millisecond)
+    sync.mutex_lock(&session.exec_mutex)
+    if now, _ := read_u32_at(handle, page + TRAMPOLINE_DONE); now != before {
+      return true
+    }
+    _ = attempt
+  }
+  // The request is still sitting there unclaimed - clear it so it cannot fire much later, out of
+  // context, when whatever stalled the hook clears.
+  write_u32_at(handle, page + TRAMPOLINE_REQUEST, 0)
+  fmt.eprintln("the hooked slot did not run within 2s - the client may be minimised, loading, or the")
+  fmt.eprintln("pinned frame slot may not actually be per-frame. Re-run `wndprobe`.")
+  return false
+}
+

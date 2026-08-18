@@ -272,11 +272,14 @@ lb_kpm :: proc(s: ^Session) -> f64 {
 }
 
 // Carry the just-committed auto target's name + local pack size forward, so the kill site can attribute
-// them after the object may be freed. Cheap + gated on an active recording (zero cost when not recording).
+// them after the object may be freed.
+//
+// NOT gated on an active recording any more. It used to be, on the grounds that only the leaderboard
+// read it - but the session statistics' per-species tally (stats_note_species) reads the same field,
+// and it is always on. Gating meant "what have I been killing" answered correctly only while you
+// happened to be recording a submission, and fell back to a live read of an object that is usually
+// already freed. The cost of ungating is one name read per target commit, i.e. roughly one per kill.
 lb_note_commit :: proc(s: ^Session, obj: uintptr, pack: int) {
-	if !s.lb_run.active {
-		return
-	}
 	s.lb_cur_pack = pack
 	if nm, ok := engine.read_obj_name(s.proc_info.handle, s.ptr_size, obj, s.layout.name_off); ok {
 		panel_buf_set(s.lb_cur_name[:], nm)
@@ -285,8 +288,9 @@ lb_note_commit :: proc(s: ^Session, obj: uintptr, pack: int) {
 	}
 }
 
-// Attribute one confirmed kill to the active span. Called from both auto kill sites (autofarm.odin).
-lb_record_kill :: proc(s: ^Session, killed_obj: uintptr) {
+// Attribute one confirmed kill to the active span. Called from record_kill_event (autofarm.odin),
+// which resolves the species through kill_species_name for this and both other tallies.
+lb_record_kill :: proc(s: ^Session, killed_obj: uintptr, name_override := "") {
 	if !s.lb_run.active {
 		return
 	}
@@ -295,13 +299,7 @@ lb_record_kill :: proc(s: ^Session, killed_obj: uintptr) {
 	if s.lb_run.max_density < s.lb_cur_pack {
 		s.lb_run.max_density = s.lb_cur_pack
 	}
-	name := panel_buf_str(s.lb_cur_name[:])
-	if name == "" {
-		// The committed name is missing (e.g. recording started mid-fight) - best-effort live read.
-		if nm, ok := engine.read_obj_name(s.proc_info.handle, s.ptr_size, killed_obj, s.layout.name_off); ok {
-			name = nm
-		}
-	}
+	name := kill_species_name(s, killed_obj, name_override)
 	if name == "" {
 		name = "?"
 	}
@@ -614,39 +612,27 @@ lb_print_board :: proc(rows: []Lb_Row, sort: int) {
 LB_SHAREABLE_KEYS := [?]string {
 	"attack_range",
 	"radar_range",
-	"density_on",
 	"density_weight",
+	// density_on is shared with its two gate values ON PURPOSE. Sharing the gates without the switch is
+	// how the rule-list cutover broke `auto`: numbers tuned while the feature was off came back driving
+	// live detours. A shared config has to carry the enable or it means something different at the
+	// other end. Same for the three farm toggles below - they change what a run DOES.
+	"density_on",
 	"density_min_gain",
 	"density_max_detour",
 	"density_hue_on",
 	"preselect_on",
-	"lookalive_on",
-	"la_hold_min",
-	"la_hold_max",
-	"la_jump_min",
-	"la_jump_max",
-	"la_jump_chance",
-	"la_hesitate_on",
-	"la_jump_on",
-	"la_step_on",
-	"la_maxrange_on",
-	"la_step_chance",
-	"la_step_spread",
-	"la_max_range",
 	"reach_gate_on",
-	"hunt_on",
-	"combat_watch_on",
-	"combat_grace",
-	"auto_stuck_on",
-	"aggro_first_on",
-	"melee_first_on",
+	"stuck_on",
+	"attack_rate_ms",
 	"melee_range",
-	"pocket_on",
 	"sfx_on",
+	"sfx_volume",
 	"fx_laser_on",
 	"trail_on",
 	"trail_len",
 	"trail_fade",
+	"stats_on",
 	"hillshade_on",
 	"hillshade_z",
 	"hillshade_light",

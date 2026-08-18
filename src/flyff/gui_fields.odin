@@ -21,7 +21,7 @@ import imgui "../../lib/odin-imgui"
 //     browse-style popups here (gui_ed_palette, gui_ed_find) dodge that by putting the search box
 //     INSIDE the popup - fine when you are looking something up, one click too many when you are
 //     filling in a field you are already typing in.
-//   - gui_nodes.odin:1805 documents the other half: a popup's id is seeded from the current window's
+//   - gui_editor.odin:1805 documents the other half: a popup's id is seeded from the current window's
 //     id stack, so OpenPopup and BeginPopup have to run in the same window. ed_params is called from
 //     two different ones (the inspector sidebar and the options form). Drawing rows inline has no id
 //     stack to get wrong.
@@ -76,10 +76,14 @@ suggest_corpus :: proc(
 	case .Var_Name:
 		return suggest_filter(chart_variable_names(doc), query, exclude)
 	case .Chart_Name:
-		// Derived from what is on disk right now, like .Var_Name is derived from the open document. The
-		// registry is scanned on the browser's throttle rather than here - this runs per frame while a
-		// field is open, and a directory listing per frame is exactly what that cache exists to avoid.
-		return suggest_filter(subchart_registry_names(), query, exclude)
+		// Every saved behaviour, from what is on disk right now - the same corpus `script list` shows.
+		// This runs per frame while a field is open, so it is a directory listing per frame; acceptable
+		// because a field is only open while somebody is typing into it, and the alternative was a cache
+		// that had to be invalidated from every save path.
+		return suggest_filter(bhv_list_names(), query, exclude)
+	case .Interaction_Name:
+		// The same deal one directory over: every saved .npc, which is what `wnd interactions` lists.
+		return suggest_filter(interaction_list_names(), query, exclude)
 	case .Str, .Num, .Duration, .Percent, .Coord:
 		return nil
 	}

@@ -969,6 +969,306 @@ cli_findpenya :: proc(session: ^Session, args: []string) {
 }
 
 // ---------------------------------------------------------------------------
+// findmurderer - EXACT credit for a kill you never targeted
+//
+// The death watch (autofarm.odin) can see any monster near you die, but not who killed it, so it falls
+// back to inferring ownership from aggro and damage. The client itself knows: CDPClient::OnMoverDeath
+// stamps the killer onto the corpse -
+//
+//     if (pAttacker->IsPlayer()) pMover->m_idMurderer = pAttacker->m_idPlayer;
+//
+// so a dead mover carries the id of whoever gets the kill, and our own CMover carries the id it should
+// equal. Pinning both turns a heuristic into a fact, and correctly DECLINES a kill stolen off us.
+//
+// It is the one finder that cannot be measured from a standing start: the evidence only exists on a
+// corpse. So it ARMS, and the death watch hands it each mob that dies near you until the answer stops
+// moving. Per corpse:
+//
+//   1. Candidate offsets A: `corpse[A] != 0` and reads ZERO on the live monsters standing around us.
+//      That single test is what kills the false pairs - m_pWorld, the map id, the level and every other
+//      field a mob shares with the player are non-zero while it is alive; m_idMurderer is the
+//      constructor's 0 until the death packet lands.
+//   2. Pair each survivor with every offset B where `player[B] == corpse[A]`.
+//   3. Tally (A, B, value) across corpses. Our own id is the same every time, so the true pair is the
+//      one that keeps agreeing; a corpse someone else killed contributes nothing that matches at all.
+//
+// Pins at MURDERER_CONFIRM agreeing corpses, provided exactly one pair is that good.
+// ---------------------------------------------------------------------------
+
+MURDERER_SPAN :: 0x4000 // how much of a CMover to compare (past hp/name, like findpenya's default)
+MURDERER_CONFIRM :: 4 // corpses that must UNANIMOUSLY agree on a pair before it is pinned
+MURDERER_MAX_SAMPLES :: 20 // give up after this many corpses and report the finalists instead
+MURDERER_PAIRS_MAX :: 4096 // bound on the candidate set
+MURDERER_LIVE_PROBES :: 8 // live monsters that must read 0 at BOTH offsets of a candidate pair
+// An id, not a float and not a pointer. The first pass without this drowned in IEEE constants: the two
+// pairs that led the tally were 0x40000000 and 0x3F800000, which are 2.0f and 1.0f - a death-animation
+// timer that is genuinely zero on a living mob and genuinely constant across corpses, and therefore
+// passes every other test this has. Character ids on this server are nowhere near 268M.
+MURDERER_ID_MAX :: u32(0x1000_0000)
+
+// One surviving (corpse offset, player offset) candidate and how many corpses have agreed on it.
+Murderer_Pair :: struct {
+  corpse_off: i64,
+  player_off: i64,
+  value:      u32,
+  hits:       int,
+}
+
+// Read <span> bytes of an object, tolerating an unmapped tail. nil when nothing came back.
+@(private = "file")
+murderer_read_object :: proc(session: ^Session, obj: uintptr) -> []byte {
+  buf := make([]byte, MURDERER_SPAN, context.temp_allocator)
+  n := engine.read_into_partial(session.proc_info.handle, obj, buf)
+  if n < 0x100 {
+    return nil
+  }
+  return buf[:(int(n) / 4) * 4]
+}
+
+// Queue a corpse for sampling. Called from record_kill_event, so EVERY confirmed kill feeds it.
+//
+// It queues rather than samples because "who killed it" and "its HP is 0" arrive on two different
+// packets: the kill verb records the moment HP reads 0, which is before MOVERDEATH has written
+// m_idMurderer. Sampling there caught the field about half the time and nothing was ever unanimous.
+// See DEATH_SETTLE_NS (autofarm.odin) - the death watch's own verdict waits for the same reason.
+murderer_note_corpse :: proc(session: ^Session, corpse: uintptr, now: i64) {
+  if !session.murderer_scan_on {
+    return
+  }
+  append(&session.murderer_pending, TC_Recent{obj = corpse, t = now})
+}
+
+// Sample every queued corpse that has had time to settle. Runs on the death-watch sweep (100ms), and
+// the corpse lingers seconds before despawning, so nothing is ever missed by waiting.
+murderer_pending_tick :: proc(session: ^Session, now: i64) {
+  i := 0
+  for i < len(session.murderer_pending) {
+    pending := session.murderer_pending[i]
+    if now - pending.t < DEATH_SETTLE_NS {
+      i += 1
+      continue
+    }
+    ordered_remove(&session.murderer_pending, i)
+    if session.murderer_scan_on {
+      murderer_sample_corpse(session, pending.obj)
+    }
+  }
+}
+
+// Fold one settled corpse into the candidate set, pinning if the answer has stopped moving.
+@(private = "file")
+murderer_sample_corpse :: proc(session: ^Session, corpse: uintptr) {
+  corpse_buf := murderer_read_object(session, corpse)
+  if corpse_buf == nil {
+    return
+  }
+  player, pok := read_player_ptr(session)
+  if !pok {
+    return
+  }
+  player_buf := murderer_read_object(session, player)
+  if player_buf == nil {
+    return
+  }
+  // Live monsters to prove a candidate offset is zero while its owner is alive. Without at least one
+  // the sample is worthless (every shared field would survive), so skip rather than pollute the tally.
+  live_bufs := make([dynamic][]byte, 0, MURDERER_LIVE_PROBES, context.temp_allocator)
+  for entry in session.death_watch {
+    if entry.counted || entry.obj == corpse {
+      continue
+    }
+    if hp, ok := read_mob_hp(session, entry.obj); !ok || hp <= 0 {
+      continue
+    }
+    if buf := murderer_read_object(session, entry.obj); buf != nil {
+      append(&live_bufs, buf)
+    }
+    if len(live_bufs) >= MURDERER_LIVE_PROBES {
+      break
+    }
+  }
+  if len(live_bufs) == 0 {
+    return
+  }
+  session.murderer_samples += 1
+
+  // A field that is EMPTY on every living monster around us. Empty means 0 **or NULL_ID** - and that
+  // second half is the whole finder: m_idMurderer is an OBJID-shaped field, so the client initialises
+  // it to 0xFFFFFFFF exactly like m_idDest beside it, and a zero-only test rejected the one offset it
+  // was looking for on every single corpse. Applied to the CORPSE side only: whether a monster's own
+  // m_idPlayer is empty is an assumption about a field we have not identified, and using it as a filter
+  // would silently discard the true pair if it is wrong.
+  empty_on_live := proc(live_bufs: [][]byte, off: int) -> bool {
+    for buf in live_bufs {
+      if off + 4 > len(buf) {
+        return false
+      }
+      if value := rd_u32le(buf, off); value != 0 && value != NULL_ID {
+        return false
+      }
+    }
+    return true
+  }
+
+  // value -> the player offsets holding it, so the pairing below is a lookup rather than a second scan.
+  player_by_value := make(map[u32][dynamic]i64, 256, context.temp_allocator)
+  for off := 0; off + 4 <= len(player_buf); off += 4 {
+    value := rd_u32le(player_buf, off)
+    if value == 0 || value >= MURDERER_ID_MAX {
+      continue
+    }
+    list, seen := player_by_value[value]
+    if !seen {
+      list = make([dynamic]i64, context.temp_allocator)
+    }
+    if len(list) < 8 { // a value repeated all over the object cannot be identifying anyway
+      append(&list, i64(off))
+    }
+    player_by_value[value] = list
+  }
+
+  for off := 0; off + 4 <= len(corpse_buf); off += 4 {
+    value := rd_u32le(corpse_buf, off)
+    if value == 0 || value >= MURDERER_ID_MAX {
+      continue
+    }
+    if !empty_on_live(live_bufs[:], off) {
+      continue // the field is populated on a living mob, so it is not "who killed this"
+    }
+    player_offs, seen := player_by_value[value]
+    if !seen {
+      continue
+    }
+    for player_off in player_offs {
+      found := false
+      for &pair in session.murderer_pairs {
+        if pair.corpse_off == i64(off) && pair.player_off == player_off && pair.value == value {
+          pair.hits += 1
+          found = true
+          break
+        }
+      }
+      if !found && len(session.murderer_pairs) < MURDERER_PAIRS_MAX {
+        append(&session.murderer_pairs, Murderer_Pair{corpse_off = i64(off), player_off = player_off, value = value, hits = 1})
+      }
+    }
+  }
+
+  // UNANIMOUS, not just "enough": the true pair is present on every corpse we killed, so one corpse
+  // that fails to show it is proof the pair is something else. Requiring hits >= n instead let a
+  // coincidence that happened to land 3 times outlive the evidence against it.
+  best := make([dynamic]Murderer_Pair, context.temp_allocator)
+  for pair in session.murderer_pairs {
+    if pair.hits >= MURDERER_CONFIRM && pair.hits == session.murderer_samples {
+      append(&best, pair)
+    }
+  }
+  // Our id can sit in the player object more than once (this character reads it at two offsets), which
+  // is not an ambiguity worth reporting: the comparison is what matters, not which copy is read. Two
+  // survivors that agree on the corpse offset and the value are ONE answer, and the lowest player
+  // offset is taken - the earliest field is the member itself rather than a copy cached beside it.
+  if len(best) > 1 {
+    same := true
+    lowest := 0
+    for pair, i in best {
+      if pair.corpse_off != best[0].corpse_off || pair.value != best[0].value {
+        same = false
+        break
+      }
+      if pair.player_off < best[lowest].player_off {
+        lowest = i
+      }
+    }
+    if same {
+      only := best[lowest]
+      clear(&best)
+      append(&best, only)
+    }
+  }
+  if len(best) == 1 {
+    session.layout.murderer_off = best[0].corpse_off
+    session.layout.idplayer_off = best[0].player_off
+    session.murderer_scan_on = false
+    fmt.printfln(
+      "\nfindmurderer: PINNED after %d corpse(s). murderer_off=0x%X idplayer_off=0x%X (your m_idPlayer = %d)",
+      session.murderer_samples, best[0].corpse_off, best[0].player_off, best[0].value,
+    )
+    fmt.println("  untargeted (AOE) kills are now credited exactly - a kill stolen off you no longer counts.")
+    if flyff_save_cfg(session.layout, flyff_cfg_path()) {
+      fmt.printfln("  saved -> %s", flyff_cfg_path())
+    }
+    fmt.print("memscan> ")
+    return
+  }
+  if session.murderer_samples >= MURDERER_MAX_SAMPLES {
+    session.murderer_scan_on = false
+    fmt.printfln("\nfindmurderer: gave up after %d corpses - %d candidate pair(s) still agree:", session.murderer_samples, len(best))
+    for pair, i in best {
+      if i >= 12 {
+        fmt.printfln("  ... and %d more", len(best) - 12)
+        break
+      }
+      fmt.printfln("  murderer_off=0x%X idplayer_off=0x%X value=%d (%d hits)", pair.corpse_off, pair.player_off, pair.value, pair.hits)
+    }
+    if len(best) == 0 {
+      fmt.println("  nothing survived. Were those kills yours? Re-arm with 'findmurderer' and kill a few solo.")
+    } else {
+      fmt.println("  pick one: 'set murderer_off 0x<a>' + 'set idplayer_off 0x<b>'. Re-arm with 'findmurderer'.")
+    }
+    fmt.print("memscan> ")
+    return
+  }
+  fmt.printfln("\nfindmurderer: corpse %d/%d sampled, %d candidate pair(s) alive. Keep killing.", session.murderer_samples, MURDERER_MAX_SAMPLES, len(session.murderer_pairs))
+  fmt.print("memscan> ")
+}
+
+// `findmurderer [off|clear]` - arm the sampler (or disarm / unpin it).
+cli_findmurderer :: proc(session: ^Session, args: []string) {
+  sub := len(args) >= 1 ? strings.to_lower(args[0], context.temp_allocator) : ""
+  switch sub {
+  case "off", "stop":
+    session.murderer_scan_on = false
+    clear(&session.murderer_pairs)
+    session.murderer_samples = 0
+    fmt.println("findmurderer: disarmed.")
+    return
+  case "clear", "reset":
+    session.murderer_scan_on = false
+    clear(&session.murderer_pairs)
+    session.murderer_samples = 0
+    session.layout.murderer_off = 0
+    session.layout.idplayer_off = 0
+    flyff_save_cfg(session.layout, flyff_cfg_path())
+    fmt.println("findmurderer: unpinned - untargeted kills are credited by aggro/damage again.")
+    return
+  }
+  if !session.attached {
+    fmt.eprintln("findmurderer: attach first.")
+    return
+  }
+  if session.layout.hp_off == 0 {
+    fmt.eprintln("findmurderer: needs hp_off (the death watch has no death signal without it). fix: setup <name>")
+    return
+  }
+  if session.layout.murderer_off != 0 && session.layout.idplayer_off != 0 {
+    fmt.printfln("findmurderer: already pinned - murderer_off=0x%X idplayer_off=0x%X (m_idPlayer reads %d).", session.layout.murderer_off, session.layout.idplayer_off, read_player_id(session))
+    fmt.println("  're-pin with 'findmurderer clear' then 'findmurderer' (needed after a game patch).")
+    return
+  }
+  if session.murderer_scan_on {
+    fmt.printfln("findmurderer: already armed - %d corpse(s) sampled, %d candidate pair(s).", session.murderer_samples, len(session.murderer_pairs))
+    return
+  }
+  session.murderer_scan_on = true
+  clear(&session.murderer_pairs)
+  session.murderer_samples = 0
+  fmt.println("findmurderer: armed. NOTHING TO TYPE - go and kill a few monsters with other live monsters")
+  fmt.printfln("  standing nearby (it needs them to tell a corpse-only field from a shared one), and it pins")
+  fmt.printfln("  itself after %d agreeing corpses. Kill them SOLO - a kill someone else lands teaches it nothing.", MURDERER_CONFIRM)
+  fmt.println("  'findmurderer off' disarms it; 'deathwatch' shows what it is working from.")
+}
+
+// ---------------------------------------------------------------------------
 // Inventory-full detection
 //
 // The player's carried items live in an embedded CItemContainer<CItemElem> m_Inventory inside CMover.

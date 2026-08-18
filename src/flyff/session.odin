@@ -28,39 +28,13 @@ Session :: struct {
   auto_last:     i64, // time.now()._nsec of the last advance attempt (throttle)
   auto_count:    int, // targets selected since auto turned on (reset on each toggle-on)
   auto_start:    i64, // time.now()._nsec when auto turned on (origin for the run timer)
-  auto_timer_at: i64, // nsec deadline at which 'auto' auto-disables ('timer' cmd); 0 = disarmed
-  auto_count_limit: int, // kill quota at which 'auto' auto-disables ('count' cmd); 0 = disarmed
 
   // Obstacle / stuck detection (see auto_monitor in target.odin). Tracks progress toward the
   // focused mob; if player->target distance plateaus while still far, the mob is blacklisted
   // (auto_blocked, skipped for BLOCKED_NS) and focus is cleared so the next tick re-acquires.
   auto_blocked:     [dynamic]TC_Recent, // mobs flagged unreachable; skipped by the picker for BLOCKED_NS
-  auto_stuck_on:    bool, // stuck-detection enabled (default on; 'stuck off' disables, e.g. for ranged)
   auto_avoid_dir:   [2]f32, // horizontal (x,z) player->last-stuck-mob delta; one-shot steer-away hint
   auto_avoid_on:    bool, // next auto pick prefers a mob on the opposite side (dot < 0) from auto_avoid_dir
-
-  // Priority ladder rung enables (see tc_pick_one / cli_priority). The pick cascade is an ordered
-  // ladder; these switch its top rungs off individually so the targeting policy is one inspectable
-  // thing instead of a set of hardcoded gates. Rung 1 (aggro) needs objid_off + iddest_off - both
-  // already pinned - and goes inert (finds nothing, ladder falls through) if either is missing.
-  // cfg-mirrored like reach_gate_on; the melee radius lives on layout.melee_range.
-  aggro_first_on:   bool, // rung 1: a mob whose m_idDest is US outranks everything, at any distance
-  melee_first_on:   bool, // rung 2: a mob within layout.melee_range of us outranks pack stickiness
-  pocket_on:        bool, // rung 4: in-attack_range, ranked nearest-to-last-kill (pack stickiness)
-
-  // Combat watch (see auto_combat_watch / auto_in_combat). Both target-drop fallbacks above assume a mob
-  // dies fast, so "distance stopped dropping" == "jammed on an obstacle". Against a high-HP mob that's
-  // false: you stand still whittling it down for 10+ seconds and the fallbacks drop the target mid-fight.
-  // While the locked mob's HP is FALLING we're demonstrably fighting it, so both fallbacks are held off;
-  // layout.combat_grace seconds after the last HP drop they resume, so a mob we genuinely can't hit
-  // (blocked, out of reach) is still skipped. Needs hp_off (pinned by `setup`); inert without it.
-  combat_watch_on:  bool,    // cfg-mirrored ('combatwatch off' to get the old drop-on-plateau behavior)
-
-  // Proactive reach gate (see cand_reachable / tc_select). When on, auto skips candidate mobs whose
-  // straight approach is blocked by terrain OR a placed-object OBB (the reach oracle) BEFORE selecting -
-  // complements the reactive stuck-monitor. Inert unless the fast object path (aobjcull_rva) is set, so
-  // it never triggers the slow scan in the pick loop. Default on; 'reachgate off' disables.
-  reach_gate_on:    bool,
 
   // Mesh-accurate reach confirm (see compute_reach / remote_intersect_objline). When on, a candidate the
   // loose OBB marks BLOCKED is re-tested with the client's own IntersectObjLine (OBB + triangle mesh) and
@@ -69,6 +43,18 @@ Session :: struct {
   // Inert unless intersectobjline_rva is set + its prologue matches. Default OFF - the injected call walks
   // the live collision linkmaps and correlated with more crashes under sustained farming; 'meshreach on'.
   mesh_reach_on:    bool,
+
+  // THE FOUR FARM TOGGLES, authoritative here at runtime and mirrored into Flyff_Layout purely so they
+  // survive a restart (loaded back by on_attach). Each has a command: `preselect`, `reachgate`,
+  // `stuck`; density's lives on layout.density_on because the two gate VALUES beside it already do.
+  //
+  // They exist as toggles rather than as chart arguments because they are not properties of a
+  // behaviour - they are how hard the picker should try, on this map, today. The rule-list cutover
+  // deleted them along with the rest of the config layer, which silently pinned all four ON and is what
+  // made `auto` stop feeling like `auto`. See the FLYFF_* block in flyff.odin for what each one means.
+  preselect_on:     bool,
+  reach_gate_on:    bool,
+  auto_stuck_on:    bool,
 
   // Geo-fence target boundary (see fence.odin / cli_fence). A flat list of +/- shapes; when active the
   // picker gates candidate mobs on fence_contains (tc_cand_skip) so the player never targets outside the
@@ -82,7 +68,7 @@ Session :: struct {
   // commands; serialized to waypoints/*.waypoints, and importable into a chart as walk_to nodes.
   // Mutated only under exec_mutex (REPL/radar); nothing on the watcher side reads it at all.
   waypoint_set:     Waypoint_Set,
-  // Whole-set undo snapshots, like the chart editor's (gui_nodes.odin), NOT the fence's pop-the-last:
+  // Whole-set undo snapshots, like the chart editor's (gui_editor.odin), NOT the fence's pop-the-last:
   // this editor renames and reorders in place, and there is no popping a rename.
   waypoint_undo:    [dynamic]Waypoint_Set,
   waypoint_redo:    [dynamic]Waypoint_Set,
@@ -102,6 +88,24 @@ Session :: struct {
   // forced false whenever density is off.
   cluster_committed:  bool,
   cluster_origin_pos: [3]f32,
+
+  // WHICH RUNG WON, tallied per run. The picker has always chosen a TC_Stage and always thrown it away,
+  // so "it stopped staying on packs" was an unfalsifiable feel. `script` prints this; script_run_begin
+  // zeroes it. This is the old tdbg stage column, rebuilt against the rule model.
+  pick_stage_counts: [TC_Stage]int,
+
+  // THE FENCE A BEHAVIOUR BROUGHT WITH IT. A `.bhv` may name a saved `.fence`; applying it has to be
+  // reversible, or running a dungeon behaviour once would silently redraw the area you had fenced by
+  // hand and leave it that way. So the live fence is parked here for the duration and put back by
+  // script_teardown - the same scoping ignore_collision gets, for the same reason.
+  fence_saved:           Fence,
+  fence_from_behaviour:  bool,
+
+  // GROUND ZONES DROPPED BY `aoe_roam`, so the next one is placed where the last did not reach. On the
+  // session rather than on the step because the verb finishes after every drop (that is what lets a
+  // midboss interrupt it), and a step's scratch does not survive that. Cleared at rules_begin. The
+  // radar draws them, which is the only way to SEE whether the placement is working.
+  aoe_zones: [dynamic]Aoe_Zone,
 
   pause_key_prev:   bool, // F10 edge-detection state for the default auto-toggle binding (see module_tick)
 
@@ -133,20 +137,76 @@ Session :: struct {
   penya_seeded:  bool,
   penya_seq:     i64, // monotonic id of the latest penya-gain event
   penya_events:  [dynamic]Penya_Event,
+  penya_pending: [dynamic]Pending_Penya, // gains seen but not yet placed - see penya_pair_tick
 
   // Kill events (Phase 6 C2): appended at each confirmed kill (both kill sites) for the radar's laser
   // beam + zap. Seq-tagged + pruned like penya_events. Reset on attach, freed on close.
   kill_seq:      i64,
   kill_events:   [dynamic]Kill_Event,
-  last_kill_ns:  i64, // time.now()._nsec of the last confirmed kill (auto OR manual); penya_tick only counts a
+  last_kill_ns:  i64, // time.now()._nsec of the last confirmed kill (auto, manual, OR untargeted); penya_tick only counts a
   // penya gain as EARNED (session total + radar pop) if it lands within LB_PENYA_KILL_WINDOW_NS of this, so
   // wallet manipulation (Perin conversion, sales) bumps your gold but not your farming stats. Set in record_kill_event.
+
+  // Session farm statistics (see stats.odin): kill + kill-paired-penya totals, the rates measured
+  // from the FIRST kill, a rolling 30-minute timeline and a per-species tally. Fed from
+  // record_kill_event and penya_tick, so it counts hand kills as well as farmed ones - which is what
+  // separates it from lb_run above, a span you start and stop deliberately in order to submit it.
+  // Reset on attach, freed on close.
+  stats:         Farm_Stats,
 
   // Manual-kill watch (kill_watch_tick): while auto is OFF, watch the player's own selected target so a
   // hand-killed mob still fires the radar laser/zap (auto_tick only detects kills while auto is running).
   manual_kill_obj:      uintptr, // the focus currently being watched (0 = none)
   manual_kill_pos:      [3]f32, // its last-known position (the death spot)
   manual_kill_recorded: bool, // already fired the event for this obj's death (guard against re-firing per tick)
+
+  // Objects whose death record_kill_event has already taken, within KILL_DEDUP_NS. Four watchers can
+  // see the same corpse and two of them poll at tick rate, so without this the same kill counts twice.
+  // Reset on attach, freed on close.
+  kill_recorded: [dynamic]TC_Recent,
+
+  // Death watch (death_watch_tick, autofarm.odin): the roster of nearby monsters, sampled ~10x/s, whose
+  // alive -> dead transition is the ONLY way a kill you never targeted becomes visible - to the penya
+  // pop, the statistics, `kills_of` and the radar laser alike. death_watch_deaths is a small ring of
+  // recent verdicts kept purely for the `deathwatch` diagnostic. Reset on attach, freed on close.
+  death_watch:        [dynamic]Death_Watch_Entry,
+  death_watch_deaths: [dynamic]Death_Watch_Verdict,
+  death_watch_at:     i64, // last sweep (nsec); the throttle baseline
+
+  // Leash tracking (leash_tick, leash.odin): per-monster estimates of the two server-side anchors that
+  // decide when it gives up the chase and runs home. Keyed by the CObj* the blips already carry, so the
+  // 60fps radar draw is a map lookup with no extra process reads; the stored objid is what catches a
+  // recycled address. Only ticks while something can display it (leash_wanted). Reset on attach.
+  leash:              map[uintptr]Leash_State,
+  leash_at:           i64, // last sweep (nsec); the throttle baseline
+
+  // Remembered spawn GROUND on the current map (spawn_store_tick, leash.odin): 30-unit cells a monster
+  // was seen resting on, which is where they live. Bound to one map and dropped when it changes, exactly
+  // like collider_memory - a resting monster re-teaches its cell within seconds, so none of this is worth
+  // persisting. Only collected while the hold overlay is on, which is what pays for its wide sweep.
+  // Feeds gather_sites, cached in gather_cache because that solver is cubic in the anchor count.
+  spawn_memory:        [dynamic]Spawn_Anchor,
+  spawn_memory_bound:  bool, // the store currently belongs to a map (the three ids below are meaningful)
+  spawn_memory_map:    u32,
+  spawn_memory_map_ok: bool, // false when landwidth_off isn't pinned - then the CWorld* is the identity
+  spawn_memory_world:  uintptr,
+  spawn_store_at:      i64, // last wide sweep (nsec)
+  spawn_store_pos:     map[uintptr][3]f32, // previous sweep's positions: the standing-still test
+  gather_cache:        [dynamic]Gather_Site,
+  gather_at:           i64,
+
+  // Is the radar window up? Written by cli_radar around its own loop. The leash tracker reads it to
+  // decide whether to sample at all - the HUD gauge's leash bar is the only consumer that does not
+  // already imply a tint mode, and sampling for a window nobody opened is pure cost.
+  radar_open:         bool,
+
+  // findmurderer (recon.odin): the armed sampler that pins murderer_off + idplayer_off, turning the
+  // watch's aggro/damage guess into the client's own answer. It cannot run from a standing start - the
+  // evidence only exists on a corpse - so it arms here and the death watch feeds it. Freed on close.
+  murderer_scan_on: bool,
+  murderer_samples: int,
+  murderer_pairs:   [dynamic]Murderer_Pair,
+  murderer_pending: [dynamic]TC_Recent, // corpses queued by record_kill_event, sampled once settled
 
   // Timestamp (nsec) of the last CONFIRMED jump - set by cli_jump and lookalive_do_jump on success, so
   // the radar can play a dot-hop animation for every jump (manual + autonomous look-alive). 0 = none.
@@ -176,15 +236,6 @@ Session :: struct {
   // kill - removing the ~0.5s post-kill enumeration gap. One precompute per locked target: auto_next_for
   // is the focus obj the cache was computed against. The cached pick is re-validated at commit time
   // (focus_set_obj); if it went stale, auto falls back to the reactive tc_select scan. Default on.
-  preselect_on:     bool,
-
-  // Look-alive mode (see cli_lookalive). Opt-in human-like farming for low-spawn quest grinds. It is
-  // pure CHART SHAPE now: with it on, auto_cfg_from_session emits a wait_random (the hesitation), a
-  // chance branch and an approach node, so the "human" behaviour is nodes you can see and delete rather
-  // than hooks inside a tick. Deliberately less efficient than the snappy loop, so default OFF. The walk
-  // and jump need 'findmove' (moveto_configured). RNG = core:math/rand (see lookalive_rand_ns).
-  lookalive_on:         bool,
-  lookalive_jump_at:    i64, // nsec of the next scheduled travel-jump attempt (0 = (re)seed on next tick)
 
   // Sweep mode (see sweep.odin / cli_sweep): a painted lane the character clears circle-by-circle. While
   // sweep_on, the picker short-circuits to "nearest mob already inside attack_range" (tc_pick_one) so
@@ -205,13 +256,6 @@ Session :: struct {
   sweep_started_at:  i64, // nsec the lane was armed (the run timer)
   sweep_kills_start: int, // auto_count when it was armed - the completion message's kill delta
   sweep_nodes_total: int, // node count at arm time (the progress readout's denominator)
-
-  // Hunt mode (cli_hunt, cfg mirror layout.hunt_on): commit to ONE target and never drop it for being
-  // far/unreachable. As a chart this is one EDGE - hold_target's fail edge goes back to approach instead
-  // of to skip_target (see bh_hunt) - plus `sidestep` on the approach, which walks around a jam rather
-  // than abandoning the mob. It also relaxes the selection reach-gate (script_pick_ctx). hunt_side_flip
-  // alternates the step side so repeated stalls sweep both ways around an obstacle.
-  hunt_on:             bool,
   hunt_side_flip:      bool, // which side the next side-step offsets to (flips every HUNT_SIDESTEP_FLIP stalls)
 
   // Behaviour machine (see behaviour.odin): the declared state machine that will eventually own
@@ -250,11 +294,6 @@ Session :: struct {
   // Pure observation - nothing reads it back to make a decision - so it is never reset on attach.
   script_trace: Script_Trace,
 
-  // What the chart's variables held at each node last time control reached it (see Script_Snapshots).
-  // Session-scoped for the same reason the trace is, and for one more: `script run <x> from <node>`
-  // is a thing you do AFTER a run died, and the snapshot is what makes starting there mean anything.
-  script_snapshots: Script_Snapshots,
-
   // Keys the tool is currently HOLDING DOWN, indexed by virtual-key code (see keys.odin). Only
   // key_down/`key hold` put anything in here: a plain press is a down/up pair inside one step, but a
   // HELD key deliberately outlives the step that pressed it, so this is the record that lets every
@@ -266,6 +305,12 @@ Session :: struct {
   // the latch is why this cannot just be re-derived per tick. Freed in on_close.
   armed_watchers: [FLYFF_MAX_ARMED_WATCHERS]Armed_Watcher,
   armed_watcher_count:  int,
+  // Which global row has control, -1 when none, plus its position within that row's steps. On the
+  // SESSION rather than on Script_Run because the globals outlive any one behaviour: they are watching
+  // whether or not something is running, which is the whole point of a global. See globals_tick.
+  global_active:  int,
+  global_pc:      int,
+  global_entered: bool,
 
   // Terrain calibration (see cli_worldscan in terrain.odin): surviving terrain-offset hypotheses,
   // narrowed across `worldscan` samples until one remains and is pinned into layout. Session-only.
@@ -319,6 +364,36 @@ Session :: struct {
   // shim), allocated once and reused. Freed with the other remote pages on detach/close. 0 = none.
   actmsg_page: uintptr,
 
+  // Opt-in for driving the client's UI at all. OFF by default: the press only works by hooking one
+  // vtable slot on a live window, which is a modification to the running client. 'wndpress on'.
+  wnd_press_on:   bool,
+
+  // The main-thread trampoline (remote_wnd_trampoline_install). The page holds the control block, the
+  // stubs AND the copied vtable, and is deliberately NEVER freed - the client can be executing inside
+  // a stub at any moment, and it keeps a working client if memscan dies without uninstalling.
+  wnd_trampoline_page:   uintptr,
+  wnd_trampoline_window: uintptr, // the object whose vptr we swapped; 0 = not installed
+  wnd_trampoline_vtable: uintptr, // its original vtable, for the restore
+
+  // Class name per vtable, from the RTTI locator at vtable[-1] (wnd_class_name). Keyed by the ABSOLUTE
+  // vtable address, so it belongs to the process and is dropped on detach. A "" value is a real entry
+  // meaning "this vtable has no readable RTTI" - caching the failures is the point, because the reader
+  // runs for every window on every 30ms watch tick.
+  wnd_class_cache: map[uintptr]string,
+
+  // Recorded NPC interactions loaded for the current run (interaction.odin). A behaviour tick must not
+  // read a file, and npc_run's poll needs the steps every tick. Dropped by script_teardown, so an
+  // interaction re-recorded between runs is picked up rather than cached forever.
+  interaction_cache: map[string]Interaction,
+
+  // The titles of every window on screen, for the `window_open` condition (wnd_title_on_screen). A
+  // THROTTLED memo rather than a live read, and the throttle is the point: a condition is asked for
+  // every rule on every 20ms tick, and answering each ask with a wnd_tree walk would read the client's
+  // whole UI fifty times a second forever. Rebuilt at most every WND_TITLES_MEMO_MS and shared by every
+  // row that asks within that window. Strings are cloned - the tree's own are temp.
+  wnd_titles:    [dynamic]string,
+  wnd_titles_at: i64, // when they were last collected; 0 = never
+
   // Cached RWX page for g_DPlay method calls (remote_send_snapshot - moveto's server-sync flush). moveto
   // field-writes the destpos then injects SendSnapshot(TRUE) so other clients see a walk. 0 = none.
   dplay_page: uintptr,
@@ -357,21 +432,18 @@ Session :: struct {
 // Initialise a fresh Session: the generic engine state, then the Flyff automation defaults, then
 // register the flyff module (hooks). Returns false if the engine arena can't be created.
 session_init :: proc(session: ^Session) -> bool {
+  session.global_active = -1 // no global rule has control (0 would claim row 0 does)
   if !engine.session_init(&session.eng) {
     return false
   }
-  session.auto_stuck_on = true // obstacle/stuck detection on by default (see auto_monitor)
-  session.combat_watch_on = true // never drop a target whose HP is falling (see auto_combat_watch)
-  session.aggro_first_on = true // ladder rung 1: kill what is coming for us first (see tc_pick_one)
-  session.melee_first_on = true // ladder rung 2: kill what is on top of us before the pack ranking
-  session.pocket_on = true // ladder rung 4: stay on the pack while it's inside attack_range
-  session.reach_gate_on = true // proactive reach gate on by default (inert until findcull sets aobjcull_rva)
-  session.preselect_on = true // precompute the next target during combat -> instant advance on kill
   // Mesh-accurate reach confirm defaults OFF: it injects a game-code thread (IntersectObjLine) per
   // OBB-blocked candidate, which walks the live collision linkmaps concurrently with the main thread -
   // a real race that correlated with more client crashes during sustained farming. The zero-injection
   // decorative filter (collscan) delivers most of the benefit safely. Opt in per session with 'meshreach on'.
   session.mesh_reach_on = false
+  // Pressing a game window defaults OFF for a harder reason than meshreach's: it is not a race we can
+  // narrow, it is one we cannot win from another thread at all. See remote_wnd_press. 'wndpress on'.
+  session.wnd_press_on = false
   session.layout = flyff_layout_default()
   // flyff.cfg at STARTUP, not only on attach. The file holds two kinds of thing under one roof: memory
   // offsets, which genuinely belong to a process, and tool preferences (ui_scale, sfx, trail, the
@@ -380,6 +452,23 @@ session_init :: proc(session: ^Session) -> bool {
   // set, and any flyff_save_cfg reached while detached wrote those defaults straight over your file.
   // on_attach still re-reads it fresh over defaults per process; this is the floor under that.
   flyff_load_cfg(&session.layout, flyff_cfg_path()) // absent file = built-in defaults, and that is fine
+  // The farm toggles, seeded from whatever that just loaded. on_attach does this again per process, but
+  // it cannot be the only place: these are plain bools, so before an attach they would all read FALSE -
+  // and false is the DANGEROUS value for two of them. reach_gate_active would report the gate off, and
+  // a bare `preselect` / `stuck` would toggle from the wrong side and print the opposite of the truth.
+  // A default that only exists after an attach is not a default.
+  session.preselect_on = session.layout.preselect_on
+  session.reach_gate_on = session.layout.reach_gate_on
+  session.auto_stuck_on = session.layout.stuck_on
+  // Farm statistics, for the same reason as the three above: on_attach resets them per process, but a
+  // zeroed struct is not the empty state. bucket_last would read as absolute bucket 0 rather than
+  // "never written", and while that happens to produce an empty series for any real clock, "empty by
+  // luck of the epoch" is not a property to leave lying around. -1 is the value that means it.
+  stats_reset(&session.stats)
+  // Write the default behaviours out if they are not there. A behaviour is a FILE - there is no
+  // built-in kind any more - so `auto` has to exist on disk before `auto on` or F10 can open it. Only
+  // fills gaps; an edited auto.bhv is never overwritten. See bhv_seed_defaults.
+  bhv_seed_defaults()
   flyff_register(session)
   return true
 }

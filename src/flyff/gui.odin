@@ -58,19 +58,20 @@ FONT_ICONS := #load("../../resource/font/material/material_icons.otf")
 ICON_VOLUME_OFF :: rune(0xe04f) // volume_off   - muted
 ICON_VOLUME_UP :: rune(0xe050) // volume_up    - sound on
 ICON_CAMERA :: rune(0xe04b) // videocam     - the map camera (follow the player / free)
-ICON_BLOCKED :: rune(0xe14b) // block        - the no-walk terrain overlay
 ICON_LAYERS :: rune(0xe53b) // layers       - the Overlays popup (what the map is allowed to draw)
 ICON_ZONE :: rune(0xe162) // select_all   - the zone editor (an area, not a pen)
 ICON_FLAG :: rune(0xe153) // flag         - the waypoint route editor (and the editor's import button)
 ICON_INVENTORY :: rune(0xf19c) // backpack     - bag gauge (0xe1a1 'inventory_2' read as an archive box)
 ICON_PENYA :: rune(0xe263) // monetization - penya gauge
+ICON_AGGRO :: rune(0xe1b3) // gps_fixed    - the "N monsters have you targeted" gauge (a lock-on reticle)
 ICON_LOCATION :: rune(0xe55c) // my_location  - recenter on the player (the map convention)
 ICON_SETTINGS :: rune(0xe8b8) // settings     - the setup traffic light
 // behaviour surface (transport + browser)
+ICON_SMART_TOY :: rune(0xf06c)
+ICON_BUSINESS_CENTER :: rune(0xeb3f)
 ICON_PLAY :: rune(0xe037) // play_arrow
 ICON_PAUSE :: rune(0xe034) // pause
-ICON_REPLAY :: rune(0xe042) // replay       - rewind to the start node
-ICON_STEP :: rune(0xe044) // skip_next    - execute one block
+ICON_REPLAY :: rune(0xe042) // replay       - read the list from the top again, every rule re-armed
 ICON_STOP :: rune(0xe047) // stop
 ICON_CHARTS :: rune(0xe97a) // account_tree - the behaviour browser
 ICON_DELETE :: rune(0xe872) // delete
@@ -78,14 +79,20 @@ ICON_COPY :: rune(0xe14d) // content_copy - duplicate a chart
 ICON_EDIT :: rune(0xe3c9) // edit         - rename
 ICON_FILE :: rune(0xe873) // description  - a saved chart
 ICON_CODE :: rune(0xe86f) // code         - a chart defined in Odin (read-only)
-// node editor (gui_nodes.odin)
-ICON_ADD :: rune(0xe145) // add          - the add-node palette / the browser's New tile
-ICON_SAVE :: rune(0xe161) // save         - write the edited chart to its .bhv
-ICON_ARRANGE :: rune(0xe871) // dashboard    - re-run the canvas layout
+// behaviour editor (gui_editor.odin)
+ICON_ADD :: rune(0xe145) // add          - a new rule / step, and the browser's New tile
+ICON_SAVE :: rune(0xe161) // save         - write the edited behaviour to its .bhv
 ICON_UNDO :: rune(0xe166) // undo
 ICON_REDO :: rune(0xe15a) // redo
-ICON_TRACE :: rune(0xe873) // description  - the run log strip under the canvas
-ICON_PROBLEM :: rune(0xe002) // warning      - the chart-lint badge
+ICON_TRACE :: rune(0xe873) // description  - the run log strip under the rule list
+ICON_PROBLEM :: rune(0xe002) // warning      - the lint badge
+ICON_ARROW_UP :: rune(0xe5d8) // arrow_upward - move a rule / step earlier
+ICON_ARROW_DOWN :: rune(0xe5db) // arrow_downward
+ICON_MORE :: rune(0xe5d3) // more_horiz   - a row's overflow menu
+ICON_CLOSE :: rune(0xe5cd) // close        - remove one row of a condition, or one step
+ICON_HELP :: rune(0xe8fd) // help_outline - how a rule list is read, on hover
+// farm statistics (gui_stats.odin)
+ICON_STATS :: rune(0xe26b) // bar_chart    - the statistics page button (and the widget's own header)
 // leaderboards (gui_leaderboard.odin)
 ICON_TROPHY :: rune(0xea23) // emoji_events - the leaderboards button
 ICON_DOWNLOAD :: rune(0xe2c4) // file_download - pull an entry's farming setup down as a .cfg
@@ -111,7 +118,6 @@ ICON_ALL := [?]rune {
   ICON_VOLUME_OFF,
   ICON_VOLUME_UP,
   ICON_CAMERA,
-  ICON_BLOCKED,
   ICON_LAYERS,
   ICON_ZONE,
   ICON_FLAG,
@@ -122,7 +128,6 @@ ICON_ALL := [?]rune {
   ICON_PLAY,
   ICON_PAUSE,
   ICON_REPLAY,
-  ICON_STEP,
   ICON_STOP,
   ICON_CHARTS,
   ICON_DELETE,
@@ -132,9 +137,17 @@ ICON_ALL := [?]rune {
   ICON_CODE,
   ICON_ADD,
   ICON_SAVE,
-  ICON_ARRANGE,
   ICON_UNDO,
   ICON_REDO,
+  ICON_ARROW_UP,
+  ICON_ARROW_DOWN,
+  ICON_MORE,
+  ICON_CLOSE,
+  ICON_SMART_TOY,
+  ICON_BUSINESS_CENTER,
+  ICON_AGGRO,
+  ICON_HELP,
+  ICON_STATS,
   ICON_TROPHY,
   ICON_DOWNLOAD,
   ICON_REFRESH,
@@ -221,7 +234,7 @@ GAUGE_ICON_W :: f32(22) // icon gutter left of a gauge bar
 @(private = "file")
 gui_scale := f32(1)
 
-// Package-visible (not file-private) because the behaviour surface in gui_behaviour.odin / gui_nodes.odin
+// Package-visible (not file-private) because the behaviour surface in gui_behaviour.odin / gui_editor.odin
 // authors its sizes at scale 1 too, and every one of them has to go through here.
 px :: #force_inline proc(v: f32) -> f32 {
   return math.round(v * gui_scale)
@@ -253,8 +266,8 @@ Gui_Frame :: struct {
   pid:           u32,
   proc_name:     string,
   // setup checklist
-  groups:        [10]Setup_Group,
-  opins:         [5]Setup_Group,
+  groups:        [11]Setup_Group,
+  opins:         [7]Setup_Group,
   setup_running: bool,
   setup_step:    int,
   // gauges
@@ -263,6 +276,15 @@ Gui_Frame :: struct {
   inv_have:      bool,
   inv_used:      int,
   inv_cap:       int,
+  // "N on you": how many monsters have US as their m_idDest right now. Its own fact, shown whenever
+  // the aggro pins exist. The leash_* half is the same gauge's BAR - how close the nearest-to-giving-up
+  // of them is to turning around (leash.odin) - and is absent until the tracker holds an anchor, in
+  // which case the gauge still shows the count with an empty bar rather than inventing a budget.
+  aggro_have:    bool,
+  aggro_on_me:   int,
+  leash_have:    bool,
+  leash_budget:  f32, // world units you could move in the WORST direction from where you stand (hold_worst)
+  leash_fraction: f32, // 0..1, how far through its leash the nearest-to-giving-up one is (the bar fill)
   // toolbar state
   sfx_on:        bool,
   nowalk_on:     bool,
@@ -272,18 +294,32 @@ Gui_Frame :: struct {
   hillshade_on:    bool,
   collmem_on:      bool,
   trail_on:        bool,
+  mob_tint:        Radar_Mob_Tint, // which monster-dot tint is painting (the two Overlays rows below)
+  hold_on:         bool, // the hold-region / gather overlay (leash.odin), which is a region, not a tint
+  // The behaviour's route: which one is being drawn (temp clone, "" = none) and whether the overlay is
+  // turned up. The route is drawn faintly regardless - see cli_route.
+  route_name:      string,
+  route_overlay_on: bool,
   fxlaser_on:      bool,
   worldscan_ready: bool,
   // tunables shown in a dialog
   attack_range:  f32,
+  // YOUR configured value for every setting, snapshotted while locked. The behaviour settings page
+  // needs these to show "as configured (3 u)" under a field it is leaving blank, and the draw phase
+  // may not touch `session` to ask. A fixed array of f64, so it is POD and copies with the frame; a
+  // toggle is 0 or 1. See settings.odin.
+  settings_yours: [Setting_Id]f64,
   // fence menu
   fence_active:  bool,
   fence_shapes:  int,
+  fence_name:    string, // temp clone; "" = drawn but never saved
 
   // Waypoint route (waypoints.odin). The rows are temp-allocated clones taken under the lock, for the
   // same reason nearby_names are: the context menu draws a name that a deferred `waypoints delete`
   // could otherwise free out from under it.
   waypoint_rows:      []Gui_Waypoint_Row,
+  waypoint_sections:  []Gui_Section_Row, // every named section of the EDITING set, in route order
+  waypoint_once:      bool, // the editing set runs once through rather than looping
   waypoint_count:     int,
   waypoint_set_name:  string,
   waypoint_map_known: bool,
@@ -293,21 +329,12 @@ Gui_Frame :: struct {
   // behaviour run state (Script_Run, snapshotted - the watcher owns the real one)
   script_active: bool,
   script_paused: bool,
-  script_step:   bool, // single-step debug mode is on
-  script_in_watcher:    bool, // an interrupt region is executing
-  // The innermost sub-chart the run is inside, or "" at the top level. Temp-cloned like the other run
-  // strings. The canvas needs it because script_node is a REMAPPED id while a call is live - it belongs
-  // to a copy of another document, so the open chart has no node with that id to highlight.
-  script_in_call:       string,
+  script_in_watcher:    bool, // a globally armed interrupt has control; the behaviour is suspended
   script_name:   string, // temp-allocated copies; they outlive the draw, not the frame
-  script_pc:     int, // 1-based, for display
-  script_len:    int, // main program length (regions are not part of the count)
+  script_pc:     int, // 1-based, within the ACTIVE RULE's steps - the only position a list has
+  script_len:    int, // how many steps that rule has
   script_line:   string,
   script_node:   Node_Id, // the current step's identity - what the editor highlights
-  // Where this run actually STARTED. Normally the chart's own start node, but `script run <x> from
-  // <node>` overrides it - and when it does, the canvas has to say so, or the START capsule sits on a
-  // node the run never touched and reads as a lie.
-  script_entry:  Node_Id,
 
   // The tail of the run trace (script.odin), for the editor's log strip. A fixed array of POD rows
   // rather than temp-allocated strings, because Gui_Frame is copied BY VALUE and every string in it is
@@ -323,11 +350,10 @@ Gui_Frame :: struct {
   // rodata literals from the avail procs, so holding them past the frame is safe.
   // Enabled global interrupts (interrupt.odin), snapshotted so the browser's checkboxes and the
   // editor's arm/disarm button can read "is this one armed" without touching the session.
-  // The RUNNING chart's watchers - its own, the ones it borrowed, and the globally armed ones, in the
-  // order they are checked. Separate from `armed` below, which is the persisted always-on set and exists
-  // whether anything is running or not.
-  watchers:      [SCRIPT_MAX_WATCHERS]Gui_Watcher_Row,
-  watcher_count:       int,
+  // The RUNNING behaviour's rules, in the order they are read. Separate from `armed` below, which is
+  // the persisted always-on interrupt list and exists whether anything is running or not.
+  rules:         [GUI_MAX_RULE_ROWS]Gui_Rule_Row,
+  rule_count:    int,
   armed:         [FLYFF_MAX_ARMED_WATCHERS]Gui_Armed_Row,
   armed_watcher_count:         int,
 
@@ -361,6 +387,26 @@ Gui_Frame :: struct {
   leaderboard_rows:         []Lb_Row, // the fetched page; Lb_Row is POD, so this is a value clone
   player_name:              string, // the character's own name, to seed the submit box
 
+  // Session farm statistics (stats.odin). All of it is snapshotted every frame, series included: the
+  // widget is always on screen and the series is POD (120 * 16 bytes), so gating it on the page being
+  // open would buy nothing and cost a branch that could disagree with itself. The species rows DO
+  // allocate, so those are page-only - same rule as leaderboard_rows above.
+  stats_on:                 bool, // the widget is turned on (layout.stats_on)
+  stats_have:               bool, // something has been killed, so the clock and the rates mean something
+  // Farming time is accruing right now. The rates are FROZEN when this is false (a paused behaviour is
+  // not farming), and a frozen number that does not say so reads as a broken one - so every surface
+  // that shows a /min figure also shows this.
+  stats_clock_running:      bool,
+  stats_kills:              int,
+  stats_penya:              i64,
+  stats_elapsed_seconds:    int,
+  stats_kills_per_minute:   f64,
+  stats_penya_per_minute:   f64,
+  stats_peak_kills_per_minute: f64,
+  stats_since_last_kill_seconds: int,
+  stats_series:             [STATS_BUCKET_COUNT]Stats_Bucket, // chronological, oldest first
+  stats_species:            []Gui_Stats_Species_Row, // temp clones, filled only while the page is open
+
   // The monster species on screen right now, deduped, for the mob-name picker. Same argument as
   // player_pos above: the spelling the field wants is on the map in front of you, so the editor
   // should not make you retype it. The offline half of the corpus is MOB_NAME_CORPUS. Temp-allocated
@@ -383,20 +429,44 @@ Gui_Armed_Row :: struct {
   why:     string,
 }
 
-// One watcher of the RUNNING chart, for the dock. It exists because "an interrupt fired" used to be a
+// How many of a behaviour's rules the dock strip will show. A cap rather than a dynamic list because
+// Gui_Frame is copied BY VALUE into the draw phase; a list long enough to need scrolling is a list you
+// would read in the editor instead.
+GUI_MAX_RULE_ROWS :: 12
+
+// One rule of the RUNNING behaviour, for the dock. It exists because "an interrupt fired" used to be a
 // single boolean on the transport strip: you could tell that something had taken over, never what, and
-// never that a watcher was armed at all until the moment it fired.
-Gui_Watcher_Row :: struct {
-  label:   string, // the watcher's own one-line description
-  fires:   int,
-  live:    bool, // this one has control right now
-  borrowed: bool, // came from another document (uses, or globally armed) rather than this chart
+// never that anything was watching at all until the moment it fired. Now every row is on screen and
+// the one with control is lit, which is the whole "read the list, the first true one wins" claim made
+// visible while it runs.
+Gui_Rule_Row :: struct {
+  label: string, // the rule's own one-line description
+  fires: int,
+  live:  bool, // this one has control right now
 }
 
 // One waypoint as the draw phase sees it. The name is a temp-allocated clone taken under the lock.
 Gui_Waypoint_Row :: struct {
   name:     string, // "" when unnamed; the panel shows the ordinal instead
   position: [2]f32,
+  // What the stop does, for the context menu's form. Same three fields the .waypoints file carries.
+  jump:     bool,
+  dwell:    f32,
+  section:  string, // "" = not in a section
+}
+
+// One species on the statistics page. The name is a temp-allocated clone taken under the lock: the
+// watcher owns the real key and a `stats reset` drained from ps.pending would free it mid-draw.
+Gui_Stats_Species_Row :: struct {
+  name:  string,
+  kills: int,
+}
+
+// One named section of the editing route, and how many times it is walked. The name is a temp clone,
+// like every other string here.
+Gui_Section_Row :: struct {
+  name:   string,
+  repeat: int,
 }
 
 // Radar-local view state the toolbar drives directly (these are cli_radar stack locals, not session
@@ -448,10 +518,17 @@ Panel_State :: struct {
   browser_rows:     [dynamic]Gui_Bhv_Row,
   browser_scan_at:  f64, // rl.GetTime() of the last directory scan (throttled, like the attach dialog)
   browser_rescan:   bool, // force a scan next frame - set after anything that changes the directory
+  browser_armed_only: bool, // the "Always on" filter chip; this replaced a second tab of the same files
   rename_from:      string, // heap-owned; "" = the rename prompt is closed
   rename_buf:       [64]u8,
   dup_from:         string, // heap-owned; "" = the duplicate prompt is closed
   dup_buf:          [64]u8,
+
+  // farm statistics (gui_stats.odin). stats_open is the full page; series_mode picks which of the two
+  // recorded quantities the timeline draws (0 kills, 1 penya) - one axis at a time, because a
+  // dual-scale overlay of two units is a chart you have to be told how to read.
+  stats_open:         bool,
+  stats_series_mode:  int,
 
   // leaderboards (gui_leaderboard.odin)
   leaderboard_open:   bool,
@@ -466,11 +543,16 @@ Panel_State :: struct {
   waypoint_context_open:   bool, // a right-click asked for the menu; consumed into an OpenPopup
   waypoint_context_seeded: bool, // one-shot: fill the text/index boxes from the latched waypoint
   waypoint_name:           [64]u8,
+  waypoint_section:        [64]u8,
+  waypoint_dwell:          f32,
   waypoint_order:          i32, // the 1-based position box
   waypoint_save_name:      [64]u8,
   waypoint_save_open:      bool,
+  fence_save_name:         [64]u8,
+  fence_save_open:         bool,
+  fence_load_open:         bool,
 
-  // node editor (gui_nodes.odin) - owns a Behaviour_Doc while it is open
+  // node editor (gui_editor.odin) - owns a Behaviour_Doc while it is open
   ed:               Gui_Editor,
 }
 
@@ -834,6 +916,55 @@ gui_text_button_w :: proc(label: cstring, pad_x: f32) -> f32 {
   return imgui.CalcTextSize(label).x + px(pad_x) * 2
 }
 
+CHIP_PAD :: f32(8) // inside padding, left and right
+CHIP_LEAD :: f32(3) // extra height over the text line, split top and bottom
+
+// A small rounded pill carrying one short fact. Distinct from gui_text_button on purpose: a chip is a
+// piece of STATE - `3 rules`, `route NewWilds`, a rule's name on the dock - drawn as a tint of its own
+// colour rather than as a button surface, so a row of them reads as a status line and not as a toolbar
+// somebody forgot to finish. It is still clickable, because most facts here have a place to go.
+//
+// `filled` is the loud form: a chip that is TRUE RIGHT NOW (the rule with control, an armed behaviour)
+// against neighbours that merely exist.
+gui_chip :: proc(id: cstring, label: cstring, col: imgui.Vec4, filled: bool, tip: cstring = nil) -> bool {
+  h := gui_chip_h()
+  w := gui_chip_w(label)
+  p := imgui.GetCursorScreenPos()
+  imgui.PushID(id)
+  clicked := imgui.InvisibleButton("##chip", {w, h})
+  imgui.PopID()
+  hovered := imgui.IsItemHovered()
+  gui_chip_draw(imgui.GetWindowDrawList(), p, w, label, col, filled, hovered, false)
+  if tip != nil && hovered {
+    imgui.SetTooltip("%s", tip)
+  }
+  return clicked
+}
+
+gui_chip_w :: proc(label: cstring) -> f32 {
+  return imgui.CalcTextSize(label).x + px(CHIP_PAD) * 2
+}
+
+gui_chip_h :: proc() -> f32 {
+  return imgui.GetTextLineHeight() + px(CHIP_LEAD) * 2
+}
+
+// The chip's pixels, split out from the widget so a surface that places its own row - the dock measures
+// and centres everything by hand - can draw one without submitting an ImGui item for it.
+//
+// `solid` is for a chip drawn straight ONTO THE MAP. The translucent fill is right on a panel, where
+// what shows through is a known dark surface; over terrain it is whatever colour the ground happens to
+// be, and the label goes with it. Same argument, and the same fix, as gui_text_button's active state.
+gui_chip_draw :: proc(dl: ^imgui.DrawList, p: imgui.Vec2, w: f32, label: cstring, col: imgui.Vec4, filled, hot, solid: bool) {
+  h := gui_chip_h()
+  r := h * 0.5
+  k := f32(filled ? 0.26 : 0.09) + f32(hot ? 0.12 : 0)
+  fill := solid ? blend(COL_TRACK, col, k, 0.94) : tint(col, k)
+  imgui.DrawList_AddRectFilled(dl, p, {p.x + w, p.y + h}, u32_of(fill), r)
+  imgui.DrawList_AddRect(dl, p, {p.x + w, p.y + h}, u32_of(tint(col, filled ? 0.75 : 0.30)), r)
+  imgui.DrawList_AddText(dl, {p.x + px(CHIP_PAD), p.y + px(CHIP_LEAD)}, u32_of(filled ? col : tint(col, 0.88)), label)
+}
+
 // A filled bar with its value printed INSIDE. The text carries a 1px near-black shadow so it stays
 // legible over both the filled and the empty half at any fill level - that readability is the whole
 // reason this is hand-drawn instead of an imgui.ProgressBar (whose overlay text has no such guarantee).
@@ -946,7 +1077,7 @@ gui_frame :: proc(session: ^Session, ps: ^Panel_State, f: ^Gui_Frame, view: Gui_
   // The editor is checked BEFORE the browser: it is opened from the browser and covers it, and the
   // browser's throttled directory scan has no business running underneath a full-screen canvas.
   if ps.ed.open {
-    gui_node_editor(ps, f)
+    editor_window(ps, f)
     return
   }
   if ps.browser_open {
@@ -955,6 +1086,13 @@ gui_frame :: proc(session: ^Session, ps: ^Panel_State, f: ^Gui_Frame, view: Gui_
   }
   if ps.leaderboard_open {
     gui_leaderboard_dialog(ps, f)
+    return
+  }
+  // Checked BEFORE the offline shell below, unlike the map-side surfaces: the numbers on it are a
+  // record of what already happened, so a detach (deliberate or not) should not yank the page out
+  // from under someone reading it.
+  if ps.stats_open {
+    gui_stats_page(ps, f)
     return
   }
 
@@ -969,7 +1107,10 @@ gui_frame :: proc(session: ^Session, ps: ^Panel_State, f: ^Gui_Frame, view: Gui_
   }
 
   gui_toolbar(ps, f, view)
-  gui_gauges(f)
+  // The bottom-left corner is a stack, drawn bottom-up: the statistics widget sits on the floor and
+  // the gauges rest on top of it. Drawing the widget FIRST means its height is known by the time the
+  // gauges ask for a position, so there is no cached size and no frame of lag.
+  gui_gauges(f, gui_stats_widget(ps, f))
   gui_recenter_fab(view)
   gui_behaviour_dock(ps, f)
   switch view.mode^ {
@@ -989,7 +1130,7 @@ gui_frame :: proc(session: ^Session, ps: ^Panel_State, f: ^Gui_Frame, view: Gui_
 // Is a dialog swallowing input this frame? cli_radar ORs this with io.WantCaptureMouse to gate map
 // input, so a click that lands NEXT TO (not on) an open dialog can't also target a mob behind it.
 gui_modal_up :: proc(ps: ^Panel_State, attached: bool) -> bool {
-  return (!attached && !ps.offline) || ps.setup_open || ps.browser_open || ps.ed.open || ps.leaderboard_open
+  return (!attached && !ps.offline) || ps.setup_open || ps.browser_open || ps.ed.open || ps.leaderboard_open || ps.stats_open
 }
 
 // ===========================================================================
@@ -1187,15 +1328,10 @@ gui_toolbar :: proc(ps: ^Panel_State, f: ^Gui_Frame, view: Gui_View) {
     }
     imgui.SameLine(0, px(6))
 
-    if gui_icon_button("nowalk", ICON_BLOCKED, f.nowalk_on, f.nowalk_on ? "No-walk overlay: ON  (N)" : "Show terrain you cannot walk through  (N)") {
-      panel_enqueue(ps, f.nowalk_on ? "nowalk off" : "nowalk on")
-    }
-    imgui.SameLine(0, px(6))
-
-    // Everything the map is ALLOWED to draw, in one list. Four of the five were CLI-only until now, and
-    // a display toggle nobody can find is a display toggle nobody uses. No-walk keeps its own button
-    // beside this AND appears in the list: it is the one people reach for constantly, so it earns the
-    // single click, while the list stays the complete answer to "what else can this show me".
+    // Everything the map is ALLOWED to draw, in one list, and it is the ONLY place they live. No-walk
+    // used to keep a dedicated button beside this as well, on the theory that the one people reach for
+    // constantly earns a single click - but two controls for one flag is a control you have to check
+    // against its twin, and the toolbar is where that cost is highest. The key (N) is the shortcut.
     if gui_icon_button("overlays", ICON_LAYERS, gui_overlays_any_on(f), gui_overlays_tip(f)) {
       imgui.OpenPopup("##overlays")
     }
@@ -1206,6 +1342,15 @@ gui_toolbar :: proc(ps: ^Panel_State, f: ^Gui_Frame, view: Gui_View) {
 
     if gui_icon_button("mute", f.sfx_on ? ICON_VOLUME_UP : ICON_VOLUME_OFF, f.sfx_on, f.sfx_on ? "Sound: on  (chime on penya, zap on kill)" : "Sound: muted") {
       panel_enqueue(ps, f.sfx_on ? "sfx off" : "sfx on")
+    }
+    imgui.SameLine(0, px(6))
+
+    // --- farm statistics. The CLICKABLE TWIN of TAB, and not optional: synthetic key presses never
+    // reach this window, so a page reachable only from the keyboard cannot be exercised or verified
+    // without a person sitting at it. Ungated - unlike the trophy there is no backend to configure,
+    // and with nothing killed yet the page says so.
+    if gui_icon_button("stats", ICON_STATS, f.stats_have, gui_stats_button_tip(f)) {
+      ps.stats_open = true
     }
 
     // --- leaderboards. Gated on a configured backend, like the raygui sidebar button before it: with no
@@ -1245,8 +1390,16 @@ GUI_OVERLAYS := [?]Gui_Overlay {
   {"No-walk terrain  (N)", "nowalk", proc(f: ^Gui_Frame) -> bool {return f.nowalk_on}},
   {"Hillshade relief  (H)", "hillshade", proc(f: ^Gui_Frame) -> bool {return f.hillshade_on}},
   {"Obstacle memory  (M)", "collmem", proc(f: ^Gui_Frame) -> bool {return f.collmem_on}},
+  {"Behaviour route  (P)", "route", proc(f: ^Gui_Frame) -> bool {return f.route_overlay_on}},
   {"Player trail", "trail", proc(f: ^Gui_Frame) -> bool {return f.trail_on}},
   {"Kill laser", "fxlaser", proc(f: ^Gui_Frame) -> bool {return f.fxlaser_on}},
+  // The two monster-dot tints. They are ONE enum (only one can paint a dot), so they read as radio
+  // buttons that happen to live in a checkbox list - which works because `mobtint` turns off the mode
+  // that is already on, making a second click on the lit row do exactly what its checkbox implies.
+  {"Mob tint: density", "mobtint density", proc(f: ^Gui_Frame) -> bool {return f.mob_tint == .Density}},
+  {"Mob tint: leash  (T)", "mobtint leash", proc(f: ^Gui_Frame) -> bool {return f.mob_tint == .Leash}},
+  // Not a tint but a region, so it composes with either of the two above rather than competing.
+  {"Hold region  (G)", "hold toggle", proc(f: ^Gui_Frame) -> bool {return f.hold_on}},
 }
 
 // True if the map is drawing ANY optional layer - the button's lit state, so the toolbar answers
@@ -1421,13 +1574,17 @@ gui_setup_state :: proc(f: ^Gui_Frame) -> (Gui_Setup_State, cstring) {
 // Gauges (bottom-left, over the map)
 // ===========================================================================
 
+// `bottom_offset` is how much of the bottom-left corner is already spoken for - the statistics
+// widget's height, 0 when it is off. The gauges sit directly on top of it.
 @(private = "file")
-gui_gauges :: proc(f: ^Gui_Frame) {
-  if !f.penya_show && !f.inv_have {
+gui_gauges :: proc(f: ^Gui_Frame, bottom_offset: f32) {
+  if !f.penya_show && !f.inv_have && !f.aggro_have {
     return
   }
   vp := imgui.GetMainViewport()
-  imgui.SetNextWindowPos({vp.Pos.x + TOOLBAR_PAD, vp.Pos.y + vp.Size.y - TOOLBAR_PAD}, .Always, {0, 1})
+  // px() on the pad: it was a raw TOOLBAR_PAD here while the toolbar's own corner used px(TOOLBAR_PAD),
+  // so at ui_scale 2 the two margins did not match. They do now.
+  imgui.SetNextWindowPos({vp.Pos.x + px(TOOLBAR_PAD), vp.Pos.y + vp.Size.y - px(TOOLBAR_PAD) - bottom_offset}, .Always, {0, 1})
   imgui.PushStyleVarImVec2(.WindowPadding, {px(10), px(9)})
   if imgui.Begin("##gauges", nil, {.NoTitleBar, .NoResize, .NoMove, .NoScrollbar, .NoSavedSettings, .AlwaysAutoResize, .NoNavInputs, .NoDocking, .NoMouseInputs}) {
     if f.penya_show {
@@ -1452,7 +1609,32 @@ gui_gauges :: proc(f: ^Gui_Frame) {
         col = imgui.Vec4{0.941, 0.471, 0.118, 1.0}
       }
       frac := f.inv_cap > 0 ? f32(f.inv_used) / f32(f.inv_cap) : 0
-      gui_gauge(ICON_INVENTORY, frac, fmt.ctprintf("%d / %d", f.inv_used, f.inv_cap), col, pulse)
+      gui_gauge(ICON_BUSINESS_CENTER, frac, fmt.ctprintf("%d / %d", f.inv_used, f.inv_cap), col, pulse)
+    }
+    if f.aggro_have {
+      // Three facts in one gauge because they are one question - how is my train doing. The COUNT is its
+      // size; the BAR is how much of its leash the nearest-to-giving-up member has spent, so it fills as
+      // you drag them and goes red just before the first one turns around; and the UNITS are how far you
+      // could move in the worst direction from where you stand without losing anybody (hold_worst, see
+      // leash.odin's hold section). Same shape as the two gauges above: a bar filling up is bad, red +
+      // pulsing at the point where it costs you something.
+      //
+      // The units are deliberately the JOINT number rather than the tightest single monster's slack,
+      // which is what this showed first and which quietly answered a different question - you can be 20
+      // units from losing one monster in one direction and have 90 in another. They agree whenever one
+      // monster binds, which is most of the time.
+      pulse := f32(0)
+      col := COL_ACCENT
+      if f.leash_have && f.leash_fraction >= LEASH_WARN_FRACTION {
+        pulse = f32(0.5 + 0.5 * math.sin(rl.GetTime() * 8.0))
+        col = COL_BAD
+      }
+      // Without an anchor there is no honest budget, so the bar stays empty and only the count shows.
+      value :=
+        f.leash_have \
+        ? fmt.ctprintf("%d on you   %.0f u", f.aggro_on_me, f.leash_budget) \
+        : fmt.ctprintf("%d on you", f.aggro_on_me)
+      gui_gauge(ICON_AGGRO, f.leash_have ? f.leash_fraction : 0, value, col, pulse)
     }
   }
   imgui.End()
@@ -1470,7 +1652,8 @@ gui_fence_menu :: proc(ps: ^Panel_State, f: ^Gui_Frame, view: Gui_View) {
   imgui.PushStyleVarImVec2(.WindowPadding, {px(10), px(10)})
   if imgui.Begin("##fence", nil, {.NoTitleBar, .NoResize, .NoMove, .NoScrollbar, .NoSavedSettings, .AlwaysAutoResize, .NoNavInputs, .NoDocking}) {
     imgui.PushStyleColorImVec4(.Text, COL_TEXT_DIM)
-    imgui.TextUnformatted(fmt.ctprintf("FENCE  %d shape%s", f.fence_shapes, f.fence_shapes == 1 ? "" : "s"))
+    fence_label := f.fence_name == "" ? "unsaved" : f.fence_name
+    imgui.TextUnformatted(fmt.ctprintf("FENCE  %s  -  %d shape%s", fence_label, f.fence_shapes, f.fence_shapes == 1 ? "" : "s"))
     imgui.PopStyleColor(1)
 
     for t, i in FENCE_TOOLS {
@@ -1520,6 +1703,24 @@ gui_fence_menu :: proc(ps: ^Panel_State, f: ^Gui_Frame, view: Gui_View) {
     if imgui.Button("Clear", {px(68), 0}) {
       panel_enqueue(ps, "fence clear")
     }
+    // SAVING IT WITHOUT LEAVING THE MAP. A fence had to be drawn here and then named at the REPL, which
+    // is the one step of the whole flow you could not do in the window - and it is the step that makes
+    // the area reusable and lets a behaviour name it.
+    imgui.SameLine(0, px(6))
+    if f.fence_shapes == 0 {
+      imgui.BeginDisabled()
+    }
+    if imgui.Button("Save...", {px(78), 0}) {
+      ps.fence_save_open = true
+      panel_buf_set(ps.fence_save_name[:], f.fence_name)
+    }
+    if f.fence_shapes == 0 {
+      imgui.EndDisabled()
+    }
+    imgui.SameLine(0, px(6))
+    if imgui.Button("Open...", {px(80), 0}) {
+      ps.fence_load_open = true
+    }
 
     imgui.PushStyleColorImVec4(.Text, COL_TEXT_DIM)
     imgui.TextUnformatted("drag to draw   Enter closes a poly")
@@ -1527,6 +1728,95 @@ gui_fence_menu :: proc(ps: ^Panel_State, f: ^Gui_Frame, view: Gui_View) {
   }
   imgui.End()
   imgui.PopStyleVar(1)
+
+  gui_fence_save_prompt(ps, f)
+  gui_fence_load_prompt(ps, f)
+}
+
+// Bring a saved area back onto the map to look at or edit. The last piece of the fence flow that still
+// needed the REPL.
+//
+// LOADING REPLACES EVERYTHING and `fence undo` cannot put it back - it drops the last SHAPE, not the
+// last load. So an area you drew and never saved is warned about by name, since that is the one state
+// where pressing this loses work.
+@(private = "file")
+gui_fence_load_prompt :: proc(ps: ^Panel_State, f: ^Gui_Frame) {
+  if !ps.fence_load_open {
+    return
+  }
+  open := true
+  if gui_begin_dialog("Open area", 380, 340, &open) {
+    names := fence_list_names()
+    if len(names) == 0 {
+      imgui.PushStyleColorImVec4(.Text, COL_TEXT_DIM)
+      imgui.TextWrapped("No saved areas yet. Draw one and press Save.")
+      imgui.PopStyleColor(1)
+    } else {
+      if f.fence_shapes > 0 && f.fence_name == "" {
+        imgui.PushStyleColorImVec4(.Text, COL_WARN)
+        imgui.TextWrapped("The area on the map has never been saved. Opening another one discards it.")
+        imgui.PopStyleColor(1)
+      } else {
+        imgui.PushStyleColorImVec4(.Text, COL_TEXT_DIM)
+        imgui.TextWrapped("Replaces what is on the map.")
+        imgui.PopStyleColor(1)
+      }
+      imgui.Dummy({0, px(4)})
+      for name in names {
+        if imgui.Selectable(fmt.ctprintf("%s", name), name == f.fence_name) {
+          panel_enqueue(ps, fmt.tprintf("fence load %s", name))
+          open = false
+        }
+      }
+    }
+  }
+  imgui.End()
+  if !open {
+    ps.fence_load_open = false
+  }
+}
+
+// Save the drawn area under a name, so a behaviour can name it back (Behaviour_Doc.fence) and so it
+// survives the next `fence clear`. The twin of gui_waypoint_save_prompt, down to the name rule - a
+// fence name is a filename AND a command argument, exactly like a chart's.
+@(private = "file")
+gui_fence_save_prompt :: proc(ps: ^Panel_State, f: ^Gui_Frame) {
+  if !ps.fence_save_open {
+    return
+  }
+  open := true
+  if gui_begin_dialog("Save area", 380, 190, &open) {
+    imgui.TextUnformatted(fmt.ctprintf("Save these %d shape(s) as:", f.fence_shapes))
+    imgui.SetNextItemWidth(px(300))
+    imgui.InputText("##fencesavename", cstring(raw_data(ps.fence_save_name[:])), len(ps.fence_save_name))
+    name := strings.trim_space(panel_buf_str(ps.fence_save_name[:]))
+    usable := bhv_name_ok(name)
+    if !usable {
+      imgui.PushStyleColorImVec4(.Text, name == "" ? COL_TEXT_DIM : COL_BAD)
+      imgui.TextUnformatted(BHV_NAME_RULE)
+      imgui.PopStyleColor(1)
+    } else if fence_exists(name) && name != f.fence_name {
+      imgui.PushStyleColorImVec4(.Text, COL_WARN)
+      imgui.TextUnformatted("An area with that name exists - saving replaces it.")
+      imgui.PopStyleColor(1)
+    } else {
+      imgui.Dummy({0, imgui.GetTextLineHeight()})
+    }
+    if !usable {
+      imgui.BeginDisabled()
+    }
+    if imgui.Button("Save", {px(120), 0}) {
+      panel_enqueue(ps, fmt.tprintf("fence save %s", name))
+      open = false
+    }
+    if !usable {
+      imgui.EndDisabled()
+    }
+  }
+  imgui.End()
+  if !open {
+    ps.fence_save_open = false
+  }
 }
 
 // ===========================================================================

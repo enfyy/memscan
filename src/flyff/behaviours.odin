@@ -1,34 +1,47 @@
 package flyff
 
-import "core:strings"
+import "core:fmt"
 import "core:time"
 
+import "../engine"
+
 // ===========================================================================
-// Built-in behaviours - the registry `script run <name>` selects from.
+// The SEEDED behaviours, and the verification set.
 //
-// Each is a plain Odin proc that builds a program. This is the library surface in use: Odin's own
-// control flow does the static work (factoring into procs, repeating over config), and only genuine
-// runtime decisions become nodes.
+// THERE IS NO SUCH THING AS A BUILT-IN BEHAVIOUR ANY MORE. `auto`, `hunt` and `sweep` used to be Odin
+// procs the runtime resolved by name, with a saved file of the same name SHADOWING one - which meant
+// two kinds of behaviour, two rows in the browser called `hunt`, and a Save button that silently
+// created the second one. Every behaviour is a file now. These procs survive only to WRITE those files
+// when they are missing (bhv_seed_defaults, called at startup and by `script reseed`), and nothing
+// resolves a name through them.
 //
-// The first group are the VERIFICATION behaviours. They exist because they were the headless test
-// suite - originally .ms files - and that coverage had to survive the text parser being deleted.
-// They deliberately use no game state, so they run fully detached and prove the walker, jump
-// resolution, loop counting, interrupt edges and mode handling without a client attached.
+// So editing `auto` is editing auto.bhv, full stop. Delete it and the next start writes the default
+// back - which is the same escape hatch "delete the file to get the original" always was, minus the
+// shadowing.
+//
+// TEST_BEHAVIOURS is the one registry that is still resolved by name, and deliberately: those are test
+// FIXTURES rather than behaviours you run, and seeding them would put two files in the browser that
+// exist only for the suite.
 // ===========================================================================
 
 Behaviour_Def :: struct {
   name:  string,
   blurb: string,
   test:  bool, // runs with nothing attached (the verification set)
-  build: proc(b: ^Builder),
+  build: proc(b: ^Rule_Builder),
+  route: string, // the waypoint set `patrol` walks, for a behaviour that has one
+  // The behaviour's own tuning - most usefully `reach_gate = .Off`, which turns the reach gate off
+  // run-wide for a map where it is simply wrong. A seeded behaviour has to be able to say this for the
+  // same reason it has to be able to name a route: it is a property of the behaviour, and one that
+  // only exists once somebody ticks a box in the editor is not a default.
+  settings: Behaviour_Settings,
 }
 
-// The behaviours a PERSON picks from. Kept separate from TEST_BEHAVIOURS below so the browser and
-// `script list` show four rows instead of thirteen - nine verification charts at the top of a chooser
-// is a list you have to read past every time to reach the one you want.
-BEHAVIOURS := [?]Behaviour_Def {
+// Written to behaviours/ when the file is not there. Not a lookup table - nothing resolves a run
+// through this; see bhv_seed_defaults.
+SEED_BEHAVIOURS := [?]Behaviour_Def {
   {
-    name = "auto", blurb = "the farm loop as a chart: scan, the priority ladder, engage, hold, count",
+    name = "auto", blurb = "the farm loop: kill whatever is around, nearest threat first",
     build = bh_auto,
   },
   {
@@ -40,70 +53,63 @@ BEHAVIOURS := [?]Behaviour_Def {
     build = bh_sweep,
   },
   {
-    name = "clockworks", blurb = "example dungeon run (needs the game + findmove + hotkeys)",
-    build = bh_clockworks,
+    name = "aoefarm",
+    blurb = "AoE farm: pull groups onto you with a targeted splash (F1, or F2 for a monster standing alone), " +
+    "then stand still and clear the pile with Q. Draw an area on the radar with E, save it, and name it under " +
+    "the gear - the collecting wanders out of the spawn without one.",
+    build = bh_aoe_farm,
+  },
+  {
+    name = "tower_relog",
+    blurb = "Reset into the Forsaken Tower: teleport to town (F9), log out (F8), log back in as indig01 from " +
+    "Fast login, walk to Gardien and take Floor B6. Needs three recorded interactions - logout_confirm, " +
+    "fast_login and tower_b6 - and 'wndpress on'. Record them with 'wnd record'.",
+    build = bh_tower_relog,
+    route = "towernpc",
+    settings = {reach_gate = .Off},
+  },
+  {
+    name = "verification",
+    blurb = "Watchdog: beep and put a red banner up when the server's 'Verification' window appears over the client. " +
+    "ARM IT WITH 'alwayson on verification' rather than running it - it is meant to sit above whatever you are " +
+    "farming, and it never touches the farm. Needs the window tree pinned ('findwnd', or 'setup <name>'), and " +
+    "does nothing at all without it.",
+    build = bh_verification_watch,
   },
 }
 
-// The VERIFICATION set. Every one of these runs with nothing attached and ends at a documented set of
-// variables, which is how a VM change gets proved without a game client - `script selftest` round-trips
-// them all, and `script run t_flow` still works if you name one.
+// The VERIFICATION set. Both run with nothing attached and end at a documented set of variables, which
+// is how a change to the block vocabulary gets proved without a game client - script_selftest_behaviours
+// runs them and checks the numbers, and `script run t_vars` still works if you name one.
 //
-// They are hidden from the browser and from `script list`, not deleted: they are the only automated
-// evidence that the walker, the graph ops, the interrupt regions and the file format still do what they
-// say. Deleting them would buy a shorter list and cost the ability to notice a regression at all.
+// THERE USED TO BE TEN. Eight of them tested CONTROL FLOW - repeat counting, if/else, three-deep
+// nesting, a back-edge loop, a two-armed branch, an interrupt region resuming the main program, a
+// failing block taking its wired fail edge, and the same failure with no edge at all. Every one of
+// those claims was about the graph, and the graph is gone; what replaced them is
+// script_selftest_rules, which proves the four rules of arbitration directly against a real rule list
+// (first match wins, higher preempts lower, the lower one RESUMES, a failure aborts the rest).
+//
+// These two survive because neither was ever about control flow. They are the only automated coverage
+// of what a BLOCK does: that a variable written by one step can be read by a later condition, that
+// `@name` interpolates in a value, and that `chance` rolls fresh on every ask instead of being a
+// constant or a cached first answer.
 TEST_BEHAVIOURS := [?]Behaviour_Def {
   {
-    name = "t_flow", blurb = "control flow: repeat counting, if/else branching", test = true,
-    build = bh_test_flow,
-  },
-  {
-    name = "t_loop", blurb = "loop mode: increments a counter forever until stopped", test = true,
-    build = bh_test_loop,
-  },
-  {
-    name = "t_interrupt", blurb = "interrupt edges: two watchers, first-match-wins, fires once each", test = true,
-    build = bh_test_interrupt,
-  },
-  {
-    name = "t_nesting", blurb = "nested blocks close correctly without end() pairs", test = true,
-    build = bh_test_nesting,
-  },
-  {
-    name = "t_graph", blurb = "graph ops: a back-edge loop and a two-armed branch (g_spins>0, g_done=1)", test = true,
-    build = bh_test_graph,
-  },
-  {
-    name = "t_irq", blurb = "an interrupt region runs a timed body then resumes (irq_a=1, irq_b=1)", test = true,
-    build = bh_test_irq,
-  },
-  {
-    name = "t_failedge", blurb = "a failing action takes its wired fail edge (fe_ok=1, fe_bad unset)", test = true,
-    build = bh_test_fail_edge,
-  },
-  {
-    name = "t_failstop", blurb = "a failing action with NO fail edge still ends the run (fe_after unset)", test = true,
-    build = bh_test_fail_stop,
-  },
-  {
-    name = "t_random", blurb = "chance rolls per visit and wait_random waits (flips=40, 0<heads<40)", test = true,
-    build = bh_test_random,
-  },
-  {
-    name = "t_vars", blurb = "a chart reads back what it set: @name in arguments + var_is/var_above (dir=A, saw_d=1, saw_a=1)", test = true,
+    name = "t_vars", blurb = "variables: @name interpolation, var_is, var_below (tv_saw_d=1, tv_saw_a=1, tv_counted=3)", test = true,
     build = bh_test_vars,
+  },
+  {
+    name = "t_random", blurb = "chance rolls fresh per ask (tr_flips=40, 0<tr_heads<40)", test = true,
+    build = bh_test_random,
   },
 }
 
-// Resolve a name across BOTH registries. The test set is hidden from the LISTS, not from the tool:
-// `script run t_flow` and `script show t_graph` still work, which is what makes them usable as
-// verification at all.
+// The verification set, by name. Hidden from the LISTS, not from the tool: `script run t_vars` and
+// `script show t_random` still work, which is what makes them usable as verification at all.
+//
+// This is the ONLY name resolution that does not go through the filesystem, and the only reason it
+// survives is that these are fixtures rather than behaviours.
 behaviour_def :: proc(name: string) -> ^Behaviour_Def {
-  for &d in BEHAVIOURS {
-    if d.name == name {
-      return &d
-    }
-  }
   for &d in TEST_BEHAVIOURS {
     if d.name == name {
       return &d
@@ -112,594 +118,391 @@ behaviour_def :: proc(name: string) -> ^Behaviour_Def {
   return nil
 }
 
-// --- verification behaviours ---------------------------------------------------------------------
-
-// Mirrors the old demo.ms exactly: counter should end at 7 (1 + 2*3), hits at 1, misses unset.
-bh_test_flow :: proc(b: ^Builder) {
-  s := seq(b)
-  set_var(&s, "greeting", "hello")
-  add_var(&s, "counter", 1)
-
-  // Odin's for would unroll this; loop_times keeps it a single runtime node, which is what the
-  // old `repeat 3` compiled to - so the test still covers the runtime loop path.
-  {
-    r := loop_times(&s, 3)
-    add_var(&r, "counter", 2)
-    wait(&r, 0.05)
-  }
-  {
-    hit := branch(&s, always())
-    add_var(&hit, "hits", 1)
-  }
-  {
-    miss := branch(&s, never())
-    add_var(&miss, "misses", 1)
-  }
-  wait(&s, 0.05)
-}
-
-bh_test_loop :: proc(b: ^Builder) {
-  b.mode = .Loop
-  s := seq(b)
-  add_var(&s, "spins", 1)
-  wait(&s, 0.05)
-}
-
-// Both conditions are always true, so the first should win each tick and each should fire exactly
-// ONCE (edge-triggered, then latched) rather than every 20ms.
-bh_test_interrupt :: proc(b: ^Builder) {
-  s := seq(b)
-  on(&s, always(), do_add("first"))
-  on(&s, always(), do_add("second"))
-  wait(&s, 30)
-}
-
-// Three levels deep, closed purely by scope exit. depth_c must run once, depth_b twice, depth_a
-// three times if the auto-closing and jump resolution are right.
-bh_test_nesting :: proc(b: ^Builder) {
-  s := seq(b)
-  {
-    a := loop_times(&s, 3)
-    add_var(&a, "depth_a", 1)
-    {
-      bb := branch(&a, always())
-      add_var(&bb, "depth_b", 1)
-      {
-        c := branch(&bb, never())
-        add_var(&c, "depth_c", 1)
+// Write the default behaviours out for any that are missing. Called at startup and by `script reseed`.
+//
+// MISSING, not different: a file that exists is yours, and re-seeding over an edit would be the tool
+// silently reverting your work. Deleting one is how you ask for the default back.
+bhv_seed_defaults :: proc(quiet := true) -> int {
+  written := 0
+  for &def in SEED_BEHAVIOURS {
+    if bhv_exists(def.name) {
+      continue
+    }
+    doc, ok := bhv_from_builtin(&def)
+    if !ok {
+      continue
+    }
+    defer behaviour_doc_free(&doc)
+    if bhv_save(&doc) {
+      written += 1
+      if !quiet {
+        fmt.printfln("  wrote %s", bhv_file_path(def.name))
       }
     }
   }
-  add_var(&s, "after", 1)
-}
-
-// The graph half of the model, built with no structured block at all: the loop is a BACK-EDGE from a
-// branch, not a `while`, which is the only way a canvas can express one. g_spins counts the passes and
-// g_done proves the true arm was taken; if the branch re-armed its clock each pass (see the walker) the
-// exit would never fire and this would spin forever.
-bh_test_graph :: proc(b: ^Builder) {
-  s := seq(b)
-  set_var(&s, "g_done", "0")
-
-  add_var(&s, "g_spins", 1)
-  top := here(b) // `here` is always "the node I just emitted" - this one is the loop head
-  wait(&s, 0.02) // yield, or the 64-steps-per-tick budget just burns
-  out := branch_node(&s, after_minutes(0.004)) // ~0.24s
-  wire(b, out, .False, top) // not yet -> go round again
-
-  add_var(&s, "g_done", 1)
-  wire(b, out, .True, here(b)) // done -> the node just emitted
-}
-
-// An interrupt whose body TAKES TIME. `always` is true on the first tick, so the region fires at once,
-// runs a 0.25s wait to completion, and returns - after which the main program must continue from where
-// it was suspended. Both vars ending at 1 is the proof: a lost pc would leave irq_b unset.
-bh_test_irq :: proc(b: ^Builder) {
-  s := seq(b)
-  on(&s, always(), do_wait(0.25))
-  add_var(&s, "irq_a", 1)
-  wait(&s, 0.05)
-  add_var(&s, "irq_b", 1)
-}
-
-// The fail edge, which is what lets a chart draw a fall-through chain (the priority ladder is pick
-// blocks wired rung-to-rung by it). The failing node's .False edge jumps PAST the node that follows it
-// in the array, so fe_bad proves the edge was taken rather than control simply falling through.
-bh_test_fail_edge :: proc(b: ^Builder) {
-  s := seq(b)
-  fail_now(&s)
-  bad_from := here(b)
-  add_var(&s, "fe_bad", 1) // must be skipped
-  skip := goto_node(&s) // the success path would land here; wired to the terminator below
-  add_var(&s, "fe_ok", 1)
-  wire(b, bad_from, .False, here(b)) // fail -> the fe_ok node just emitted
-  return_node(&s)
-  wire(b, skip, .True, here(b))
-}
-
-// The other half of the same rule: an UNWIRED failure must still stop the program, which is what a
-// walk that cannot start relies on. fe_after must never be set.
-bh_test_fail_stop :: proc(b: ^Builder) {
-  s := seq(b)
-  fail_now(&s)
-  add_var(&s, "fe_after", 1)
-}
-
-// The randomness the look-alive behaviours are built from. 40 flips: heads landing on 0 or 40 has
-// probability 2^-39, so "strictly between" is a safe assertion and catches the two ways this breaks -
-// a roll that is really a constant, or one armed once and then cached for every later visit.
-// The wait proves wait_random blocks at all; the printed run time should land in its 0.2-0.4s window.
-bh_test_random :: proc(b: ^Builder) {
-  s := seq(b)
-  {
-    r := loop_times(&s, 40)
-    add_var(&r, "flips", 1)
-    {
-      h := branch(&r, chance(50))
-      add_var(&h, "heads", 1)
-    }
-  }
-  wait_between(&s, 0.20, 0.40)
-  add_var(&s, "done", 1)
-}
-
-// The read half of the variable story, which had no coverage at all because until now there was nothing
-// to read a variable WITH. Three separate claims, and each one fails a different way:
-//
-//   dir=A     - the flip happened, so `var_is` saw the value the chart itself had set a node earlier
-//   saw_d=1   - the FIRST test took its true arm (dir was still "D")
-//   saw_a=1   - `var dir @next` copied one variable into another, i.e. a VALUE argument interpolated
-//   counted=3 - var_above/var_below bound a loop, so a numeric read works on text written by `add`
-//
-// It runs fully detached, like the rest of the t_* set: no key, no client, no game state.
-bh_test_vars :: proc(b: ^Builder) {
-  s := seq(b)
-  set_var(&s, "dir", "D")
-  set_var(&s, "next", "A")
-
-  // Case-insensitive text match, and the value came from set_var above rather than from a literal here.
-  {
-    yes := branch(&s, var_is("dir", "d"))
-    add_var(&yes, "saw_d", 1)
-  }
-  set_var(&s, "dir", "@next") // the VALUE interpolates - this is the flip
-  {
-    yes := branch(&s, var_is("dir", "A"))
-    add_var(&yes, "saw_a", 1)
-  }
-
-  // A counter driven to exactly 3 by a back-edge loop whose exit is a numeric read of the counter. If
-  // var_above compared text instead of numbers this would either never exit or exit on the first pass.
-  add_var(&s, "counted", 1)
-  top := here(b) // `here` is "the node I just emitted", so this names the counter - the loop head
-  wait(&s, 0.02) // yield, or the 64-instructions-per-tick budget just burns
-  out := branch_node(&s, var_above("counted", 2))
-  wire(b, out, .False, top) // not there yet -> count again
-
-  add_var(&s, "done", 1)
-  wire(b, out, .True, here(b)) // done -> the node just emitted
-}
-
-// Clones, because `on` stores the action as-is and script_step_free will delete its strings - a
-// borrowed literal reaching that delete corrupts the heap. Same rule as the do_* helpers in
-// builder.odin: action constructors own their strings, condition constructors borrow.
-@(private = "file")
-do_add :: proc(name: string) -> Script_Action {
-  a := Script_Action{kind = .Add}
-  a.strs[0] = strings.clone(name)
-  a.nums[0] = 1
-  return a
+  return written
 }
 
 // ===========================================================================
-// `auto`, AS A CHART
+// THE BUILT-IN BEHAVIOURS
 //
-// This is the migration's point: the farm loop is no longer a precedence chain of booleans inside one
-// tick function, it is a graph you can look at and rewire.
+// The numbers make the migration's point better than any argument: `auto` was 19 nodes and 14 wires,
+// `hunt` was 16 and 12, and each is now ONE ROW. The priority ladder did not go anywhere - it lives
+// inside `kill`, which calls tc_pick_one, which IS the ladder. What went away is DRAWING it, and the
+// whole Auto_Cfg layer that existed to decide which nodes got emitted.
 //
-// WHY IT IS GENERATED FROM A CONFIG rather than written out flat. Every existing command that shaped
-// `auto` - priority, preset, density, lookalive, hunt, timer, kills - keeps working unchanged, because
-// they all still write the same fields and those fields now decide WHICH NODES GET EMITTED. Odin's
-// control flow runs at build time (see builder.odin), so `priority melee off` is not a flag the ladder
-// consults at run time: the pick_melee node simply is not in the chart. That is what "the ladder is
-// editable" has to mean for it to be worth anything.
-//
-// THE SHAPE. Every pick_* rung fails when it has nothing, so the ladder is a chain wired by fail
-// edges, and each rung's SUCCESS edge jumps forward to the engage section:
-//
-//     scan_mobs ──fail──────────────────────────────────────────────► idle
-//        │
-//        ▼
-//     pick_aggro ──fail──► pick_melee ──fail──► ... ──► pick_nearest ──fail──► idle
-//        │                    │                             │
-//        └────────────────────┴──── success ────────────────┘
-//                                     ▼
-//              [wait_random] ─► [chance?] ─► [approach] ─► lock_target ─► hold_target
-//                                                              │fail          │fail
-//                                                              ▼              ▼
-//                                                             top          skip_target ─► top
-//                                                       ┌── target_died? ──┐
-//                                                    yes│                  │no
-//                                                  count_kill            top
+// The three used to be "the same chart with different wiring", which was the honest description of a
+// design where behaviour was expressed as edge placement. They are now three different sentences.
 // ===========================================================================
 
-// The knobs the three built-in charts are ASSEMBLED from. Each one below supplies a fixed literal.
+// THE FARM LOOP. Kill whatever is around, nearest threat first.
 //
-// This used to be filled from live session state, so `density off` / `lookalive on` / `hunt on` etc.
-// rebuilt the chart with different nodes. That whole layer is gone: the chart IS the configuration now.
-// `script export auto as myfarm` gives you an editable copy, the options tab sets every value in it,
-// and deleting a node is how a rung gets turned off - one place describing one behaviour, instead of a
-// command set and a graph that had to be kept saying the same thing.
+// IT PRESSES ITS OWN ATTACK KEY. The key used to be deliberately blank, on the reasoning that damage
+// was somebody else's job - an always-on `attack` behaviour, or the player. That was true when arming
+// one was a single command you already had armed; it stopped being true when the always-on list became
+// a per-session thing you have to remember, and "auto targets everything and hits none of it" is not a
+// farm loop. F2 because it is the attack every other behaviour in the set already presses.
 //
-// It stays a struct rather than becoming three hand-written builders because the three charts are
-// genuinely the same chart with different wiring, and a shared shape is what keeps them that way.
-Auto_Cfg :: struct {
-  names:               string, // target spec, "" = any monster
-  aggro:               bool,   // rung 1
-  melee:               bool,   // rung 2
-  avoid:               bool,   // rung 3 - post-skip opposite-side steer
-  pocket:              bool,   // rung 4
-  density:             bool,   // rungs 5+6
-  hesitate:            bool,   // human reaction delay before engaging
-  hold_min, hold_max:  f64,
-  approach:            bool, // walk to the mob before locking it
-  step_chance:         f64,  // % of engages that take the scenic route (single-hop approach only)
-  step_spread:         f64,
-  max_range:           f64, // >0 = keep hopping until this close
-  sidestep:            bool, // never drop a target; step around a jam (hunt)
-  grace:               f64,  // combat-watch grace, seconds
-  kills:               int,  // stop after N kills (0 = unlimited)
-  minutes:             f64,  // stop after N minutes (0 = unlimited)
-}
-
-// The target list as a spec string parse_target_names can read back (the same text you would type
-// after `auto`). Quoted so names with spaces survive the round trip.
-auto_names_spec :: proc(s: ^Session) -> string {
-  if len(s.auto_names) == 0 {
-    return ""
-  }
-  b := strings.builder_make(context.temp_allocator)
-  for n, i in s.auto_names {
-    if i > 0 {
-      strings.write_string(&b, ",")
-    }
-    strings.write_string(&b, "'")
-    strings.write_string(&b, n)
-    strings.write_string(&b, "'")
-  }
-  return strings.to_string(b)
-}
-
-// The live session, for behaviours that read configuration while BUILDING - which is the whole trick
-// behind bh_auto: `priority melee off` has to decide whether the pick_melee NODE exists, and that
-// decision happens here, not at run time.
-//
-
-// The full ladder, no walking, no theatrics - what `auto` did with a stock config. Everything that
-// used to be a toggle is a NODE now: delete `pick_density` to stop pack-steering, add an `approach`
-// to walk in, wire `hold_target`'s fail edge back to it to get hunt. Edit a copy (`script export auto
-// as myfarm`) rather than this, or a rebuild takes your changes away.
-bh_auto :: proc(b: ^Builder) {
-  auto_chart(
-    b,
-    Auto_Cfg {
-      aggro = true,
-      melee = true,
-      avoid = true,
-      pocket = true,
-      density = true,
-      grace = f64(FLYFF_COMBAT_GRACE),
-    },
-  )
-}
-
-// EMIT FIRST, WIRE SECOND throughout - a rung's fail edge names the rung after it, which does not
-// exist yet when the earlier one is emitted.
-auto_chart :: proc(b: ^Builder, cfg: Auto_Cfg) {
-  s := seq(b)
-  b.mode = .Loop
-
-  // A time limit is an interrupt, not a branch: `timer` stops auto wherever it is, not only at the
-  // moment a kill happens to complete.
-  if cfg.minutes > 0 {
-    on(&s, after_minutes(cfg.minutes), do_abort())
-  }
-
-  section(b, "Look around")
-  scan_mobs(&s, cfg.names)
-  top := here(b)
-
-  // --- the ladder ---
-  section(b, "Pick a target")
-  rungs := make([dynamic]Node_Id, context.temp_allocator)
-  if cfg.aggro {
-    pick_aggro(&s)
-    append(&rungs, here(b))
-  }
-  if cfg.melee {
-    pick_melee(&s)
-    append(&rungs, here(b))
-  }
-  if cfg.avoid {
-    pick_avoid(&s)
-    append(&rungs, here(b))
-  }
-  if cfg.pocket {
-    pick_pocket(&s)
-    append(&rungs, here(b))
-  }
-  if cfg.density {
-    pick_cluster(&s)
-    append(&rungs, here(b))
-    pick_density(&s)
-    append(&rungs, here(b))
-  }
-  pick_nearest(&s) // the fallback rung is not optional - without it the ladder can answer nothing
-  append(&rungs, here(b))
-
-  // --- engage ---
-  section(b, "Close in")
-  engage := Node_Id(0)
-  mark :: proc(cur: Node_Id, b: ^Builder) -> Node_Id {return cur != 0 ? cur : here(b)}
-
-  if cfg.hesitate {
-    wait_between(&s, cfg.hold_min, cfg.hold_max)
-    engage = mark(engage, b)
-  }
-  // The scenic-route roll applies to the SINGLE-hop detour only. A max_range approach is not a
-  // preference - it is how you get in range at all - so it is never rolled for. Same split auto made.
-  roll := cfg.approach && cfg.max_range <= 0 && cfg.step_chance > 0 && cfg.step_chance < 100
-  chance_node := Node_Id(0)
-  if roll {
-    chance_node = branch_node(&s, chance(cfg.step_chance))
-    engage = mark(engage, b)
-  }
-  appr := Node_Id(0)
-  if cfg.approach {
-    approach(&s, cfg.max_range, cfg.step_spread, cfg.sidestep)
-    appr = here(b)
-    engage = mark(engage, b)
-  }
-  lock_target(&s)
-  lock := here(b)
-  engage = mark(engage, b)
-
-  section(b, "Fight")
-  hold_target(&s, cfg.grace)
-  hold := here(b)
-
-  died := branch_node(&s, target_died())
-  count_kill(&s)
-  killed_node := here(b)
-
-  quota := Node_Id(0)
-  if cfg.kills > 0 {
-    quota = branch_node(&s, killed(cfg.kills))
-    abort(&s) // reached only on the true arm; falls through to the goto below, which never runs
-  }
-  back := goto_node(&s)
-
-  // --- skip / idle tails ---
-  section(b, "Give up on it")
-  skip_target(&s)
-  skip := here(b)
-  back2 := goto_node(&s)
-
-  section(b, "Nothing to do")
-  wait(&s, 0.3) // nothing eligible: wait a beat rather than spinning the 64-steps-per-tick budget
-  idle := here(b)
-  back3 := goto_node(&s)
-
-  // --- wiring ---
-  wire(b, top, .False, idle) // the scan itself failed (not in-game / unpinned)
-  for id, i in rungs {
-    wire(b, id, .True, engage)
-    wire(b, id, .False, i + 1 < len(rungs) ? rungs[i + 1] : idle)
-  }
-  if roll {
-    wire(b, chance_node, .True, appr)
-    wire(b, chance_node, .False, lock)
-  }
-  if appr != 0 {
-    wire(b, appr, .False, skip)
-  }
-  wire(b, lock, .False, top) // it died or moved out from under the pick - rescan
-  wire(b, hold, .False, skip)
-  wire(b, died, .True, killed_node)
-  wire(b, died, .False, top)
-  if quota != 0 {
-    wire(b, quota, .False, top) // under quota - keep going (the true arm falls into `stop`)
-  }
-  wire(b, back, .True, top)
-  wire(b, back2, .True, top)
-  wire(b, back3, .True, top)
+// Blank is still expressible - clear the key in the editor, or `kill` with no key argument - so a setup
+// that really does drive damage from elsewhere loses nothing.
+bh_auto :: proc(b: ^Rule_Builder) {
+  rule_row(b, "Kill whatever is around", all(always()))
+  rule_step(b, do_kill(key = "f2"))
 }
 
 // HUNT: commit to one monster and never drop it.
 //
-// The same parts as bh_auto, wired differently - which is the argument for the whole migration. Hunt
-// used to be a flag consulted in four separate places inside auto_tick (`hunt_steering_on`), because
-// "never drop the target" is not a step, it is a change to where several edges point. Here it is
-// exactly that: hold_target's fail edge goes back to APPROACH instead of to skip_target, and approach
-// carries sidestep, so a jam steps around the obstacle rather than abandoning the mob.
-bh_hunt :: proc(b: ^Builder) {
-  // Fixed, like bh_auto: sidestep is what makes it hunt, and the spread keeps the walk-in from looking
-  // machine-straight. Both were session flags; both are now just what this chart IS.
-  cfg := Auto_Cfg{aggro = true, melee = true, pocket = true, sidestep = true, step_spread = 8, grace = f64(FLYFF_COMBAT_GRACE)}
-  s := seq(b)
-  b.mode = .Loop
-
-  section(b, "Look around")
-  scan_mobs(&s, cfg.names)
-  top := here(b)
-
-  section(b, "Pick a target")
-  pick_aggro(&s) // something already on us outranks the ladder, even when hunting
-  aggro := here(b)
-  pick_nearest(&s)
-  nearest := here(b)
-
-  section(b, "Close in")
-  approach(&s, 0, cfg.step_spread, true) // sidestep: step around a jam, never give up
-  appr := here(b)
-  lock_target(&s)
-  lock := here(b)
-
-  section(b, "Fight")
-  hold_target(&s, cfg.grace)
-  hold := here(b)
-
-  died := branch_node(&s, target_died())
-  count_kill(&s)
-  killed_node := here(b)
-  back := goto_node(&s)
-
-  section(b, "Nothing to do")
-  wait(&s, 0.3)
-  idle := here(b)
-  back2 := goto_node(&s)
-
-  wire(b, top, .False, idle)
-  wire(b, aggro, .True, appr)
-  wire(b, aggro, .False, nearest)
-  wire(b, nearest, .True, appr)
-  wire(b, nearest, .False, idle)
-  wire(b, appr, .False, top) // lost the mob entirely (died to someone else / despawned) - re-pick
-  wire(b, lock, .False, top)
-  wire(b, hold, .False, appr) // THE hunt edge: jammed or out of reach -> go at it again, do not skip
-  wire(b, died, .True, killed_node)
-  wire(b, died, .False, top)
-  wire(b, back, .True, top)
-  wire(b, back2, .True, top)
+// This is the clearest case in the whole migration. "Never drop the target" was a flag consulted in
+// four separate places inside auto_tick; then it was a chart where hold_target's fail edge pointed at
+// approach instead of skip_target, plus sidestep on the approach - i.e. behaviour expressed as where
+// two edges point. It is now one argument on one verb.
+bh_hunt :: proc(b: ^Rule_Builder) {
+  rule_row(b, "Commit to one monster and never let go", all(always()))
+  rule_step(b, do_kill(key = "f2", sidestep = true))
 }
 
 // SWEEP: clear a painted lane, never leaving it.
 //
-// sweep_lane owns the route and hands the tick back when the circle it is standing in needs working;
-// pick_in_range is the whole ladder here, because anything else would propose a walk off the lane.
-bh_sweep :: proc(b: ^Builder) {
-  cfg := Auto_Cfg{}
-  s := seq(b)
-  b.mode = .Loop
+// Two rows, and their ORDER is the whole rule: anything already in reach is dealt with before the lane
+// is driven any further. That used to be a fail-edge chain from sweep_lane into the in-range pick.
+//
+// `in_range` on the kill is what keeps it on the lane - it replaces the whole ladder with the sweep
+// rung, so selection can never propose a walk off the route. Without it the first aggro rung would
+// pull the character away, which is the one thing sweep mode exists to prevent.
+bh_sweep :: proc(b: ^Rule_Builder) {
+  // NOT `always` - that would shadow the lane row below it and the sweep would never move. The
+  // rule-list linter catches exactly this, and caught it here.
+  rule_row(b, "Clear what is already in reach", all(mob_within("", 0)))
+  rule_step(b, do_kill(key = "f2", in_range = true))
 
-  section(b, "Drive the lane")
-  sweep_lane(&s)
-  lane := here(b)
-
-  section(b, "Pick a target")
-  scan_mobs(&s, cfg.names)
-  scan := here(b)
-  pick_in_range(&s)
-  inr := here(b)
-  lock_target(&s)
-  lock := here(b)
-
-  section(b, "Fight")
-  hold_target(&s, cfg.grace)
-  hold := here(b)
-
-  died := branch_node(&s, target_died())
-  count_kill(&s)
-  killed_node := here(b)
-  back := goto_node(&s)
-
-  section(b, "Give up on it")
-  skip_target(&s)
-  skip := here(b)
-  back2 := goto_node(&s)
-
-  section(b, "Lane finished")
-  abort(&s) // the lane finished - end the run rather than idling on a route that no longer exists
-  done := here(b)
-
-  wire(b, lane, .False, done)
-  wire(b, scan, .False, lane)
-  wire(b, inr, .False, lane) // nothing in reach: back to the lane so it hops forward
-  wire(b, lock, .False, lane)
-  wire(b, hold, .False, skip)
-  wire(b, died, .True, killed_node)
-  wire(b, died, .False, lane)
-  wire(b, back, .True, lane)
-  wire(b, back2, .True, lane)
+  // `lane_painted` rather than `always`: the old `always` said "this row is the fall-through", which is
+  // true only in a behaviour that exists to sweep. As a condition it is portable - these two rows drop
+  // into any behaviour above its normal farm row and make a right-drag on the radar mean something
+  // there too, which is the whole point of the condition existing.
+  rule_row(b, "Drive the painted lane", all(lane_painted()))
+  rule_step(b, do_sweep_lane())
 }
 
-// --- the dungeon example ---------------------------------------------------------------------
+// AOE FARM: collect a pile, then stand still and clear it.
+//
+// A different loop from `auto`, not a variant of it. Instead of killing one monster at a time you cast a
+// targeted splash at whichever monster has the most idle friends around it, making that whole group
+// chase you; you repeat until the area is mostly angry monsters; then you stop moving and spam a
+// self-centred AoE while they walk into it. Then you collect again - the survivors plus whatever
+// respawned.
+//
+// FOUR ROWS, AND THE ORDER IS THE ENTIRE DESIGN. Each one is the answer to a trap this codebase has
+// already paid for once:
+//
+//   - THE CLEAR ROWS SIT ABOVE THE PULL, because rules_arbitrate only lets a strictly HIGHER rule
+//     preempt. Below the pull they could never run at all: `pull`'s WHEN would win every tick.
+//   - THEY ARE `once`, NOT `while`. A while rule is stopped the instant its WHEN goes false, so a clear
+//     triggered by "twelve on me" would be yanked off the job at the eleventh corpse and go back to
+//     collecting mid-fight. `once` latches and runs the step to completion; the step's own `until` is
+//     the real terminator. Same distinction that abandoned a boss mid-kill in `wilds`.
+//   - THE PULL'S WHEN IS `free_mobs 1`, NOT `always`. With `always` it would win the list and then abort
+//     at 2Hz once there was nothing left to collect, and everything below it would only ever run inside
+//     a 500ms backoff window - the starvation livelock, in its flip-flopping form. As a condition it
+//     simply goes false and hands over cleanly.
+//   - ROW 4 IS THE FLOOR. `free_mobs` cannot afford a reach raycast per candidate at tick rate, so it
+//     can report monsters `pull` will refuse. If that happens while something is hitting us, row 4 makes
+//     sure the character is at least fighting rather than standing still failing to pick.
+//
+// Both clear rows re-arm themselves: after a clear nothing is on you, their conditions go false, the
+// latch clears.
+//
+// NO ROUTE AND NO AREA are named here. An AoE farm is one spot, not a walk - and the geo-fence is what
+// stops the collecting wandering out of the spawn (monsters de-aggro once dragged too far from where
+// they were pulled). Draw one with E on the radar, save it, and name it in the gear popup; naming a
+// fence this file cannot know about would only produce a lint warning on a fresh install.
+//
+// The keys and the six numbers are all arguments, so tuning is an edit in the editor rather than a
+// rebuild. F1 splash / F2 single / Q clear are placeholders that match nothing in particular.
+bh_aoe_farm :: proc(b: ^Rule_Builder) {
+  ZONE :: f32(45) // how far out "the spawn" reaches, for every count and every clear
+  CAP :: 12 // how many on you is a big enough pile
+  LEFT :: 3 // fewer idle monsters than this and the zone is picked clean
 
-// Config lives in a struct, not in the program - retuning is editing values, not logic.
-Dungeon_Cfg :: struct {
-  portal:               [3]f32,
-  boss:                 string,
-  tp, attack, pet, out: string,
-  acquire_tries:        int,
-  watchdog_minutes:     f64,
+  rule_row(b, "The pile is big enough - clear it", all(aggro_on_me(ZONE, CAP)), fire_on_edge = true)
+  rule_step(b, do_aoe("q", ZONE, target = true), all(not(aggro_on_me(ZONE))))
+
+  rule_row(
+    b, "The zone is picked clean - clear what I have",
+    all(aggro_on_me(ZONE), not(free_mobs(LEFT, ZONE))), fire_on_edge = true,
+  )
+  rule_step(b, do_aoe("q", ZONE, target = true), all(not(aggro_on_me(ZONE))))
+
+  rule_row(b, "Collect another group", all(free_mobs(1, ZONE)))
+  rule_step(b, do_pull("f1", single_key = "f2", radius = 6, cast_range = 18))
+
+  rule_row(b, "Something is on me and nothing above worked", all(aggro_on_me(ZONE)))
+  rule_step(b, do_aoe("q", ZONE, target = true), all(not(aggro_on_me(ZONE))))
 }
 
-CLOCKWORKS := Dungeon_Cfg {
-  portal           = {6800, 0, 3300},
-  boss             = "Clockworks",
-  tp               = "7",
-  attack           = "2",
-  pet              = "9",
-  out              = "8",
-  acquire_tries    = 8,
-  watchdog_minutes = 8,
+// TOWER RELOG: teleport to town, log out, log back in on another character, and enter the dungeon.
+//
+// THE FIRST BEHAVIOUR THAT OUTLIVES ITS OWN CHARACTER, and that is what makes it shaped differently
+// from everything above. For most of the minute it takes there is no player object, no world and no
+// route to walk - so the four rows are not four things to do, they are four PLACES THE CLIENT CAN BE,
+// and each one hands over by leaving the client somewhere the next row recognises.
+//
+// WHY A PHASE VARIABLE when the rule list is meant to make positions unnecessary. Because the world
+// cannot tell these phases apart on its own: `in_world` is just as true standing in town at the start
+// as it is after the relog, so a row gated on the world alone would fire at tick 1 and skip the whole
+// point. The variable is what distinguishes "before" from "after" here.
+//
+// EVERY ROW IS `once`. A rule list has no end, so an `always` row would come back round and press F9
+// again the moment anything below it finished - the edge latch is what makes a one-way sequence
+// expressible at all (see bh_test_vars, which uses the same trick to spell "do this at the start").
+// The cost is that an aborted row cannot retry, which is exactly why row 1 exists.
+//
+// SO THE ORDER HERE IS SEQUENCE, NOT URGENCY, which is the one thing to keep in mind before moving a
+// row: a latched `once` rule steps aside for ever, so each row simply hands the list to the one below
+// it. Everywhere else in this file position means "interrupt what is running", and it still does -
+// that is precisely what row 1 uses it for.
+//
+// THE ROWS RUN TOP TO BOTTOM AND THAT IS LOAD-BEARING, not just tidy. Variables are SESSION-scoped, not
+// run-scoped: `script run tower_relog` does not clear them (script_selftest_behaviours has to clear
+// them by hand, which is the proof), so a second run starts with `phase` still holding whatever the
+// first one left. With the opening move BELOW the phase rows, that stale value would win tick 1 and the
+// run would skip straight to walking at the NPC without ever logging out. Above them it cannot: only a
+// strictly higher rule preempts, so row 2 takes the list on tick 1 whatever `phase` says and its first
+// step overwrites it.
+//
+// ROW 1 IS THE WATCHDOG, and it is not decoration. Every other row can abort - a dialog that never
+// opens, a login screen that looks different, an NPC that walked off - and because they are `once`,
+// aborting means the run goes quiet rather than looping. Five minutes is far longer than the whole
+// sequence takes and far shorter than a farming session, so it turns "it silently did nothing" into a
+// red banner. It is the shape module_help recommends for a time limit: a rule, not a mode.
+//
+// THREE RECORDINGS, deliberately not three hardcoded press sequences. Every window in this chain is
+// server-custom (the Fast login panel, the tower's floor list) so nothing about them is knowable from
+// the client source - `wnd record` captures the ids AND the waits between them, which is what makes the
+// replay re-sync against server latency instead of guessing at sleeps. See interaction.odin.
+bh_tower_relog :: proc(b: ^Rule_Builder) {
+  // The NPC that takes you into the tower. A literal because a seeded behaviour is a starting point you
+  // edit - `script show tower_relog` prints it and the editor makes it a text field. It must be the
+  // EXACT name, case aside: name_matches compares whole strings, not fragments.
+  NPC :: "Gardien"
+  // The map F9 lands you on, and the one Gardien stands on - it is the `map` line of the towernpc
+  // waypoint set, so the two cannot drift apart without the route breaking too.
+  TOWN_MAP :: 1
+
+  rule_row(b, "Watchdog - a relog does not take five minutes", all(after_minutes(5)), fire_on_edge = true)
+  // No quotes in the message: a .bhv string argument is single-quoted, so an embedded quote ends it
+  // early and the rest of the line is read as the next argument. The round-trip selftest catches it.
+  rule_step(b, do_alert("tower relog stalled - script trace says where", "danger", 0))
+  rule_step(b, do_stop())
+
+  // The opening move: `once` against `always` is how a rule list says "at the start".
+  //
+  // THE WAIT AFTER F9 ENDS WHEN THE TELEPORT LANDS, not after a fixed count. It has to cover a cast
+  // plus a zone load, and F8 pressed a moment too early logs you out at the FARM SPOT rather than in
+  // town - so a fixed number is either too slow every single run or occasionally wrong, and 8 seconds
+  // was visibly the former. `on_map` is the honest test: at_position compares x/z only, so a dungeon
+  // can sit on top of a town coordinate, and `in_world` stays true across a teleport for most of it.
+  // The 25 is only a ceiling now; the step ends the moment the map is TOWN_MAP.
+  rule_row(b, "Teleport to town, then log out", all(always()), fire_on_edge = true)
+  rule_step(b, do_var("phase", "logout")) // FIRST, so a stale phase from an earlier run cannot survive
+  rule_step(b, do_key("f9"))
+  rule_step(b, do_wait(25), all(on_map(TOWN_MAP)))
+  rule_step(b, do_key("f8"))
+  rule_step(b, do_npc_run("logout_confirm"))
+  rule_step(b, do_var("phase", "login"))
+
+  // BOTH ROWS OF THIS CONDITION MATTER. `phase` alone would fire while the client was still tearing the
+  // world down, and `window_open` alone would fire if that panel were ever on screen for another reason.
+  // Together they say "the logout finished AND the login screen is up", which is the only moment the
+  // recording below was made in.
+  rule_row(b, "Log back in as indig01", all(var_is("phase", "login"), window_open("Fast login")), fire_on_edge = true)
+  rule_step(b, do_npc_run("fast_login"))
+  rule_step(b, do_var("phase", "enter"))
+
+  // `patrol` walks the one stop of the `towernpc` route, so where Gardien stands is an editable
+  // waypoint rather than a number baked in here. `in_world` is what holds this row off through the
+  // whole world load. The wait after the target is for the server to acknowledge the selection - the
+  // menu answer inside the recording is refused outright if GetObjFocus() is still NULL when it lands
+  // (interaction_step_run).
+  // THREE ROWS, and none is redundant: the phase says the login finished, `in_world` says the character
+  // is built and drawable, and `on_map` says the world that got built is the RIGHT one. Without the last
+  // of those the route could start walking during a load that lands somewhere else.
+  rule_row(
+    b, "Walk to " + NPC + " and take Floor B6",
+    all(var_is("phase", "enter"), in_world(), on_map(TOWN_MAP)), fire_on_edge = true,
+  )
+  rule_step(b, do_patrol())
+  rule_step(b, do_target(NPC))
+  rule_step(b, do_wait(0.5))
+  rule_step(b, do_npc_run("tower_b6"))
+  rule_step(b, do_stop())
 }
 
-bh_clockworks :: proc(b: ^Builder) {
-  dungeon_run(b, CLOCKWORKS)
+// THE VERIFICATION WATCHDOG. Shout when the server puts its anti-bot window up. (Nothing to do with the
+// test fixtures below, which this file has always called "the verification behaviours" - this one is a
+// behaviour you actually arm.)
+//
+// IT IS ARMED, NOT RUN. `alwayson on verification` puts this row above whatever is farming, where
+// globals_tick reads it every tick whether something is running or not. Running it with `script run`
+// would work, but it would be the only thing running, which is the opposite of the point.
+//
+// ONE ROW AND NOTHING ELSE, because noticing is the whole job: the alert is a `start`-only step, so the
+// behaviour underneath is suspended for exactly one tick and then resumes mid-flight. Anything more
+// here - stopping, logging out, pressing at the window - is a decision about YOUR account that a
+// watchdog has no business making on its own.
+//
+// EDGE-TRIGGERED, so it fires once per appearance rather than once per tick. globals_tick forces that
+// on any armed row whatever it says, but `fire_on_edge` is set anyway so the file is honest if it is
+// ever run directly: level-triggered, a window that stays up would restart the envelope and beep at
+// tick rate for as long as it was there.
+//
+// THE BEEP IS THE POINT, not the banner. The banner is drawn on the radar window, and the case this
+// exists for is the one where you are not looking at it - alert's own `beep` flag is a MessageBeep, the
+// only half that still reaches you with the radar shut. 30 seconds because a fade is kinder than a
+// banner that has to be dismissed, and long enough to still be up if you were only in the next room.
+//
+// The title is a case-insensitive SUBSTRING, so "Verification", "Verification Code" and "Bot
+// Verification" all match. It is a plain argument: retune it in the editor if the server renames it.
+bh_verification_watch :: proc(b: ^Rule_Builder) {
+  rule_row(b, "The verification window is up", all(window_open("Verification")), fire_on_edge = true)
+  rule_step(b, do_alert("VERIFICATION WINDOW", "danger", 30, beep = true))
 }
 
-// A whole dungeon, built from plain Odin procs. Note there is no `call` node anywhere - the
-// sub-sequences below are procedures, which is what sub-scripts were always imitating.
-dungeon_run :: proc(b: ^Builder, cfg: Dungeon_Cfg) {
-  s := seq(b)
+// ===========================================================================
+// THE VERIFICATION BEHAVIOURS
+// ===========================================================================
 
-  // Safety rails, checked before every step for the whole run.
-  on(&s, player_within(25), do_abort())
-  on(&s, after_minutes(cfg.watchdog_minutes), do_abort())
+// The read half of the variable story. Four claims, each failing a different way:
+//
+//   tv_saw_d=1   - the first test took its turn while tv_dir was still "D", matched case-insensitively
+//   tv_dir=A     - `var tv_dir @tv_next` copied one variable into another, i.e. a VALUE interpolated
+//   tv_saw_a=1   - and the rule below it then saw the NEW value, so a rule's condition is re-read
+//   tv_counted=3 - var_below bound a `while` rule, so a numeric read works on text written by `add`
+//
+// Rule 1 is `once` against `always`, which is how a rule list spells "do this at the start": the
+// condition never goes false, so the edge latch means it can never fire twice.
+bh_test_vars :: proc(b: ^Rule_Builder) {
+  rule_row(b, "Seed the values", all(always()), fire_on_edge = true)
+  rule_step(b, do_var("tv_dir", "D"))
+  rule_step(b, do_var("tv_next", "A"))
 
-  teleport_to(&s, cfg.tp, cfg.portal)
-  walk(&s, cfg.portal)
-  wait(&s, 5) // zone load
+  rule_row(b, "Saw D, and flip to whatever tv_next holds", all(var_is("tv_dir", "d")), fire_on_edge = true)
+  rule_step(b, do_add("tv_saw_d", 1))
+  rule_step(b, do_var("tv_dir", "@tv_next"))
 
-  acquire(&s, cfg.boss, cfg.acquire_tries)
-  require(&s, not(no_target())) // never got it - abort rather than flail
+  rule_row(b, "Saw A", all(var_is("tv_dir", "A")), fire_on_edge = true)
+  rule_step(b, do_add("tv_saw_a", 1))
 
-  ensure_pet(&s, cfg.pet)
-  fight(&s, cfg.attack)
-
-  wait(&s, 4) // let the pet loot
-  key(&s, cfg.out)
+  // A `while` rule bounded by a numeric read of the counter it is incrementing. If var_below compared
+  // text instead of numbers this would either never stop or stop on the first pass.
+  rule_row(b, "Count to three", all(var_below("tv_counted", 3)))
+  rule_step(b, do_add("tv_counted", 1))
 }
 
-// Press the teleport hotkey, wait out the loading screen, and PROVE we arrived.
-teleport_to :: proc(s: ^Seq, hotkey: string, dest: [3]f32) {
-  key(s, hotkey)
-  wait(s, 4)
-  require(s, near(dest, 60))
+// The randomness the look-alive behaviours are built from, and the one claim worth making about it:
+// `chance` is rolled FRESH on every ask. The two ways that breaks are a roll that is really a constant
+// and a roll armed once and then cached for every later visit; both show up here as tr_heads landing
+// on exactly 0 or exactly 40.
+//
+// 40 flips: heads hitting either end has probability 2^-39, so "strictly between" is a safe assertion.
+// The two rows share the counter, so every tick is exactly one flip whichever of them wins - the top
+// row is the heads case and the bottom is the tails case.
+bh_test_random :: proc(b: ^Rule_Builder) {
+  rule_row(b, "Heads", all(var_below("tr_flips", 40), chance(50)))
+  rule_step(b, do_add("tr_heads", 1))
+  rule_step(b, do_add("tr_flips", 1))
+
+  rule_row(b, "Tails", all(var_below("tr_flips", 40)))
+  rule_step(b, do_add("tr_flips", 1))
 }
 
-// Retry targeting. The retry count is a build-time loop, so it unrolls - the runtime only ever sees
-// "if nothing selected, target, wait".
-acquire :: proc(s: ^Seq, name: string, tries: int) {
-  for _ in 0 ..< tries {
-    try := branch(s, no_target())
-    pick(&try, name)
-    wait(&try, 0.5)
+// --- the verification run ---------------------------------------------------------------------------
+
+// Run both verification behaviours headlessly and check what they left behind. Synchronous: it drives
+// rules_tick by hand rather than waiting on the watcher thread, and neither fixture depends on
+// wall-clock time, so the suite cannot go flaky on a slow machine.
+script_selftest_behaviours :: proc(session: ^Session) {
+  fmt.println("  --- verification behaviours ---")
+  fails := 0
+  ALL_VARS :: []string {
+    "tv_dir", "tv_next", "tv_saw_d", "tv_saw_a", "tv_counted", "tr_flips", "tr_heads",
   }
-}
+  get :: proc(session: ^Session, name: string) -> string {
+    v, _ := engine.session_var_get(&session.eng, name)
+    return v
+  }
+  run :: proc(session: ^Session, name: string, ticks: int, fails: ^int) -> bool {
+    script_stop(session)
+    for v in ALL_VARS {
+      engine.session_var_set(&session.eng, v, "")
+    }
+    script_cmd_run(session, []string{name})
+    if !session.script.active {
+      fmt.eprintfln("  FAIL: '%s' refused to start", name)
+      fails^ += 1
+      return false
+    }
+    for _ in 0 ..< ticks {
+      ctx := Behaviour_Context {
+        session = session,
+        now     = time.now()._nsec,
+        board   = &session.bh_board,
+      }
+      rules_tick(&ctx)
+    }
+    return true
+  }
 
-ensure_pet :: proc(s: ^Seq, hotkey: string) {
-  p := branch(s, no_pet())
-  key(&p, hotkey)
-  wait(&p, 1)
-}
+  if run(session, "t_vars", 20, &fails) {
+    check :: proc(session: ^Session, name, want: string, fails: ^int) {
+      if got := get(session, name); got != want {
+        fmt.eprintfln("  FAIL: t_vars left %s='%s', expected '%s'", name, got, want)
+        fails^ += 1
+      }
+    }
+    check(session, "tv_saw_d", "1", &fails)
+    check(session, "tv_dir", "A", &fails)
+    check(session, "tv_saw_a", "1", &fails)
+    check(session, "tv_counted", "3", &fails)
+  }
 
-// Spam the attack key until the target goes away. Gating on no_target rather than target HP is
-// deliberate: with nothing selected an HP read fails and reads as "not below", which would spin here
-// forever.
-fight :: proc(s: ^Seq, hotkey: string) {
-  f := loop_until(s, no_target())
-  key(&f, hotkey)
-  wait(&f, 0.4)
+  // 40 flips need 40 ticks (one rule runs per tick); 80 gives the list room to settle with both rows
+  // false, which is also the state it has to be able to reach.
+  if run(session, "t_random", 80, &fails) {
+    if get(session, "tr_flips") != "40" {
+      fmt.eprintfln("  FAIL: t_random flipped %s times, expected 40", get(session, "tr_flips"))
+      fails += 1
+    }
+    heads := get(session, "tr_heads")
+    if heads == "" || heads == "0" || heads == "40" {
+      fmt.eprintfln("  FAIL: t_random got %s heads out of 40 - 'chance' is not rolling per ask", heads == "" ? "0" : heads)
+      fails += 1
+    }
+  }
+  script_stop(session)
+  for v in ALL_VARS {
+    engine.session_var_set(&session.eng, v, "")
+  }
+  if fails == 0 {
+    fmt.println("  PASS: variables interpolate and read back, and 'chance' rolls fresh on every ask")
+  }
 }

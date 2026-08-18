@@ -45,6 +45,10 @@ layout_set_field :: proc(layout: ^Flyff_Layout, key: string, v: u64) -> bool {
     layout.hp_off = i64(v)
   case "penya_off":
     layout.penya_off = i64(v)
+  case "murderer_off":
+    layout.murderer_off = i64(v)
+  case "idplayer_off":
+    layout.idplayer_off = i64(v)
   case "petid_off":
     layout.petid_off = i64(v)
   case "lb_penya_cap":
@@ -91,28 +95,14 @@ layout_set_field :: proc(layout: ^Flyff_Layout, key: string, v: u64) -> bool {
     layout.collider_memory_range = f32(v) // integer fallback; cli_set / flyff_load_cfg parse it as a float first
   case "density_weight":
     layout.density_weight = f32(v) // integer fallback; cli_set / flyff_load_cfg parse it as a float first
-  case "density_on":
-    layout.density_on = v != 0
   case "density_min_gain":
     layout.density_min_gain = int(v)
+  case "attack_rate_ms":
+    layout.attack_rate_ms = int(v)
   case "density_max_detour":
     layout.density_max_detour = f32(v) // integer fallback; cli_set / flyff_load_cfg parse it as a float first
-  case "la_hold_min":
-    layout.la_hold_min = f32(v) // integer fallback; cli_set / flyff_load_cfg parse it as a float first
-  case "la_hold_max":
-    layout.la_hold_max = f32(v) // integer fallback; cli_set / flyff_load_cfg parse it as a float first
-  case "la_jump_min":
-    layout.la_jump_min = f32(v) // integer fallback; cli_set / flyff_load_cfg parse it as a float first
-  case "la_jump_max":
-    layout.la_jump_max = f32(v) // integer fallback; cli_set / flyff_load_cfg parse it as a float first
-  case "la_jump_chance":
-    layout.la_jump_chance = int(v)
-  case "la_step_chance":
-    layout.la_step_chance = int(v)
   case "la_step_spread":
     layout.la_step_spread = f32(v) // integer fallback; cli_set / flyff_load_cfg parse it as a float first
-  case "la_max_range":
-    layout.la_max_range = f32(v) // integer fallback; cli_set / flyff_load_cfg parse it as a float first
   case "aobjcull_rva":
     layout.aobjcull_rva = uintptr(v)
   case "camera_rva":
@@ -123,6 +113,30 @@ layout_set_field :: proc(layout: ^Flyff_Layout, key: string, v: u64) -> bool {
     layout.coll_type_off = i64(v)
   case "intersectobjline_rva":
     layout.intersectobjline_rva = uintptr(v)
+  case "wndroot_rva":
+    layout.wndroot_rva = uintptr(v)
+  case "wnd_notify_slot":
+    layout.wnd_notify_slot = i64(v)
+  case "wnd_command_slot":
+    layout.wnd_command_slot = i64(v)
+  case "wnd_frame_slot":
+    layout.wnd_frame_slot = i64(v)
+  case "wnd_parent_off":
+    layout.wnd_parent_off = i64(v)
+  case "wnd_children_off":
+    layout.wnd_children_off = i64(v)
+  case "wnd_id_off":
+    layout.wnd_id_off = i64(v)
+  case "wnd_visible_off":
+    layout.wnd_visible_off = i64(v)
+  case "wnd_style_off":
+    layout.wnd_style_off = i64(v)
+  case "wnd_title_off":
+    layout.wnd_title_off = i64(v)
+  case "wnd_rect_off":
+    layout.wnd_rect_off = i64(v)
+  case "wnd_push_off":
+    layout.wnd_push_off = i64(v)
   case "landobj_off":
     layout.landobj_off = i64(v)
   case "sendactmsg_rva":
@@ -139,6 +153,8 @@ layout_set_field :: proc(layout: ^Flyff_Layout, key: string, v: u64) -> bool {
     layout.iddest_off = i64(v)
   case "forward_off":
     layout.forward_off = i64(v)
+  case "typeflag_off":
+    layout.typeflag_off = i64(v)
   case "dplay_destpos_off":
     layout.dplay_destpos_off = i64(v)
   case "sendsnapshot_rva":
@@ -163,6 +179,8 @@ flyff_save_cfg :: proc(layout: Flyff_Layout, path: string) -> bool {
   fmt.sbprintfln(&b, "name_off=0x%X", layout.name_off)
   fmt.sbprintfln(&b, "hp_off=0x%X", layout.hp_off)
   fmt.sbprintfln(&b, "penya_off=0x%X", layout.penya_off)
+  fmt.sbprintfln(&b, "murderer_off=0x%X", layout.murderer_off)
+  fmt.sbprintfln(&b, "idplayer_off=0x%X", layout.idplayer_off)
   fmt.sbprintfln(&b, "petid_off=0x%X", layout.petid_off)
   fmt.sbprintfln(&b, "inv_off=0x%X", layout.inv_off)
   fmt.sbprintfln(&b, "item_stride=0x%X", layout.item_stride)
@@ -187,37 +205,23 @@ flyff_save_cfg :: proc(layout: Flyff_Layout, path: string) -> bool {
   fmt.sbprintfln(&b, "density_on=%d", layout.density_on ? 1 : 0)
   fmt.sbprintfln(&b, "density_min_gain=%d", layout.density_min_gain)
   fmt.sbprintfln(&b, "density_max_detour=%v", layout.density_max_detour)
-  fmt.sbprintfln(&b, "density_hue_on=%d", layout.density_hue_on ? 1 : 0)
+  fmt.sbprintfln(&b, "mob_tint=%s", mob_tint_name(layout.mob_tint))
+  fmt.sbprintfln(&b, "hold_on=%d", layout.hold_on ? 1 : 0)
   fmt.sbprintfln(&b, "preselect_on=%d", layout.preselect_on ? 1 : 0)
-  fmt.sbprintfln(&b, "lookalive_on=%d", layout.lookalive_on ? 1 : 0)
-  fmt.sbprintfln(&b, "la_hold_min=%v", layout.la_hold_min)
-  fmt.sbprintfln(&b, "la_hold_max=%v", layout.la_hold_max)
-  fmt.sbprintfln(&b, "la_jump_min=%v", layout.la_jump_min)
-  fmt.sbprintfln(&b, "la_jump_max=%v", layout.la_jump_max)
-  fmt.sbprintfln(&b, "la_jump_chance=%d", layout.la_jump_chance)
-  fmt.sbprintfln(&b, "la_hesitate_on=%d", layout.la_hesitate_on ? 1 : 0)
-  fmt.sbprintfln(&b, "la_jump_on=%d", layout.la_jump_on ? 1 : 0)
-  fmt.sbprintfln(&b, "la_step_on=%d", layout.la_step_on ? 1 : 0)
-  fmt.sbprintfln(&b, "la_maxrange_on=%d", layout.la_maxrange_on ? 1 : 0)
-  fmt.sbprintfln(&b, "la_step_chance=%d", layout.la_step_chance)
-  fmt.sbprintfln(&b, "la_step_spread=%v", layout.la_step_spread)
-  fmt.sbprintfln(&b, "la_max_range=%v", layout.la_max_range)
   fmt.sbprintfln(&b, "reach_gate_on=%d", layout.reach_gate_on ? 1 : 0)
+  fmt.sbprintfln(&b, "stuck_on=%d", layout.stuck_on ? 1 : 0)
+  fmt.sbprintfln(&b, "attack_rate_ms=%d", layout.attack_rate_ms)
   fmt.sbprintfln(&b, "bgkeys_on=%d", layout.bgkeys_on ? 1 : 0)
-  fmt.sbprintfln(&b, "hunt_on=%d", layout.hunt_on ? 1 : 0)
-  fmt.sbprintfln(&b, "combat_watch_on=%d", layout.combat_watch_on ? 1 : 0)
-  fmt.sbprintfln(&b, "combat_grace=%v", layout.combat_grace)
-  fmt.sbprintfln(&b, "auto_stuck_on=%d", layout.auto_stuck_on ? 1 : 0)
-  fmt.sbprintfln(&b, "aggro_first_on=%d", layout.aggro_first_on ? 1 : 0)
-  fmt.sbprintfln(&b, "melee_first_on=%d", layout.melee_first_on ? 1 : 0)
   fmt.sbprintfln(&b, "melee_range=%v", layout.melee_range)
-  fmt.sbprintfln(&b, "pocket_on=%d", layout.pocket_on ? 1 : 0)
   fmt.sbprintfln(&b, "sfx_on=%d", layout.sfx_on ? 1 : 0)
+  fmt.sbprintfln(&b, "sfx_volume=%v", layout.sfx_volume)
   fmt.sbprintfln(&b, "fx_laser_on=%d", layout.fx_laser_on ? 1 : 0)
+  fmt.sbprintfln(&b, "route_overlay_on=%d", layout.route_overlay_on ? 1 : 0)
   fmt.sbprintfln(&b, "trail_on=%d", layout.trail_on ? 1 : 0)
   fmt.sbprintfln(&b, "trail_len=%v", layout.trail_len)
   fmt.sbprintfln(&b, "trail_fade=%v", layout.trail_fade)
   fmt.sbprintfln(&b, "alert_scale=%v", layout.alert_scale)
+  fmt.sbprintfln(&b, "stats_on=%d", layout.stats_on ? 1 : 0)
   fmt.sbprintfln(&b, "hillshade_on=%d", layout.hillshade_on ? 1 : 0)
   fmt.sbprintfln(&b, "hillshade_z=%v", layout.hillshade_z)
   fmt.sbprintfln(&b, "hillshade_light=%v", layout.hillshade_light)
@@ -231,6 +235,18 @@ flyff_save_cfg :: proc(layout: Flyff_Layout, path: string) -> bool {
   fmt.sbprintfln(&b, "coll_obj3d_off=0x%X", layout.coll_obj3d_off)
   fmt.sbprintfln(&b, "coll_type_off=0x%X", layout.coll_type_off)
   fmt.sbprintfln(&b, "intersectobjline_rva=0x%X", layout.intersectobjline_rva)
+  fmt.sbprintfln(&b, "wndroot_rva=0x%X", layout.wndroot_rva)
+  fmt.sbprintfln(&b, "wnd_notify_slot=0x%X", layout.wnd_notify_slot)
+  fmt.sbprintfln(&b, "wnd_command_slot=0x%X", layout.wnd_command_slot)
+  fmt.sbprintfln(&b, "wnd_frame_slot=0x%X", layout.wnd_frame_slot)
+  fmt.sbprintfln(&b, "wnd_parent_off=0x%X", layout.wnd_parent_off)
+  fmt.sbprintfln(&b, "wnd_children_off=0x%X", layout.wnd_children_off)
+  fmt.sbprintfln(&b, "wnd_id_off=0x%X", layout.wnd_id_off)
+  fmt.sbprintfln(&b, "wnd_visible_off=0x%X", layout.wnd_visible_off)
+  fmt.sbprintfln(&b, "wnd_style_off=0x%X", layout.wnd_style_off)
+  fmt.sbprintfln(&b, "wnd_title_off=0x%X", layout.wnd_title_off)
+  fmt.sbprintfln(&b, "wnd_rect_off=0x%X", layout.wnd_rect_off)
+  fmt.sbprintfln(&b, "wnd_push_off=0x%X", layout.wnd_push_off)
   fmt.sbprintfln(&b, "landobj_off=0x%X", layout.landobj_off)
   fmt.sbprintfln(&b, "sendactmsg_rva=0x%X", layout.sendactmsg_rva)
   fmt.sbprintfln(&b, "actmover_off=0x%X", layout.actmover_off)
@@ -275,7 +291,6 @@ flyff_load_cfg :: proc(layout: ^Flyff_Layout, path: string) -> bool {
   }
   content := string(data)
   lines := strings.split(content, "\n", context.temp_allocator)
-  saw_density_on := false // for the legacy density_weight migration below
   for raw in lines {
     line := strings.trim_space(raw)
     if line == "" || strings.has_prefix(line, "#") {
@@ -354,6 +369,12 @@ flyff_load_cfg :: proc(layout: ^Flyff_Layout, path: string) -> bool {
       }
       continue
     }
+    if key == "sfx_volume" {
+      if fv, ok := strconv.parse_f64(val); ok {
+        layout.sfx_volume = clamp(f32(fv), 0, 1) // "+penya" sound level - parse as float
+      }
+      continue
+    }
     if key == "hillshade_z" {
       if fv, ok := strconv.parse_f64(val); ok {
         layout.hillshade_z = f32(fv) // vertical exaggeration (relief depth) - parse as float
@@ -390,76 +411,51 @@ flyff_load_cfg :: proc(layout: ^Flyff_Layout, path: string) -> bool {
       }
       continue
     }
-    if key == "combat_grace" {
-      if fv, ok := strconv.parse_f64(val); ok {
-        layout.combat_grace = f32(fv) // seconds since the last HP drop - parse as float
-      }
-      continue
-    }
     if key == "melee_range" {
       if fv, ok := strconv.parse_f64(val); ok {
         layout.melee_range = f32(fv) // ladder rung 2 radius (world units) - parse as float
       }
       continue
     }
-    // Look-alive fractional tunables (seconds / world units). la_jump_chance + la_step_chance are plain
-    // ints -> generic path below.
-    if key == "la_hold_min" || key == "la_hold_max" || key == "la_jump_min" || key == "la_jump_max" || key == "la_step_spread" || key == "la_max_range" {
-      if fv, ok := strconv.parse_f64(val); ok {
-        switch key {
-        case "la_hold_min":
-          layout.la_hold_min = f32(fv)
-        case "la_hold_max":
-          layout.la_hold_max = f32(fv)
-        case "la_jump_min":
-          layout.la_jump_min = f32(fv)
-        case "la_jump_max":
-          layout.la_jump_max = f32(fv)
-        case "la_step_spread":
-          layout.la_step_spread = f32(fv)
-        case "la_max_range":
-          layout.la_max_range = f32(fv)
-        }
+    // Persisted runtime toggles, bool-parsed. Deliberately NOT in layout_set_field: bgkeys is
+    // session-mirrored (its CLI toggle keeps both sides in sync; a raw `set` would silently desync),
+    // and sfx/fxlaser have their own commands.
+    // The monster-dot tint is an enum now (mob_tint). density_hue_on was its bool predecessor and is
+    // still READ so an existing flyff.cfg keeps the mode the user left it in; it is no longer written,
+    // so the key retires itself on the next save.
+    if key == "mob_tint" {
+      layout.mob_tint = mob_tint_parse(val) or_else layout.mob_tint
+      continue
+    }
+    if key == "density_hue_on" {
+      if val == "1" || strings.equal_fold(val, "true") || strings.equal_fold(val, "on") {
+        layout.mob_tint = .Density
       }
       continue
     }
-    if key == "density_on" {
-      saw_density_on = true
-      layout.density_on = val == "1" || strings.equal_fold(val, "true") || strings.equal_fold(val, "on")
-      continue
-    }
-    // Persisted runtime toggles - bool-parsed like density_on. Deliberately NOT in layout_set_field:
-    // the first three are session-mirrored (their CLI toggles keep both sides in sync; a raw `set`
-    // would silently desync), and sfx/fxlaser have their own commands.
-    if key == "preselect_on" || key == "lookalive_on" || key == "reach_gate_on" || key == "bgkeys_on" || key == "hunt_on" || key == "combat_watch_on" || key == "auto_stuck_on" || key == "aggro_first_on" || key == "melee_first_on" || key == "pocket_on" || key == "sfx_on" || key == "fx_laser_on" || key == "trail_on" || key == "hillshade_on" || key == "nowalk_on" || key == "collider_memory_on" || key == "collider_memory_map" || key == "density_hue_on" || key == "la_hesitate_on" || key == "la_jump_on" || key == "la_step_on" || key == "la_maxrange_on" {
+    if key == "bgkeys_on" || key == "sfx_on" || key == "fx_laser_on" || key == "trail_on" || key == "stats_on" || key == "route_overlay_on" || key == "hillshade_on" || key == "nowalk_on" || key == "collider_memory_on" || key == "collider_memory_map" || key == "density_on" || key == "preselect_on" || key == "reach_gate_on" || key == "stuck_on" || key == "hold_on" {
       bv := val == "1" || strings.equal_fold(val, "true") || strings.equal_fold(val, "on")
       switch key {
-      case "preselect_on":
-        layout.preselect_on = bv
-      case "lookalive_on":
-        layout.lookalive_on = bv
-      case "reach_gate_on":
-        layout.reach_gate_on = bv
       case "bgkeys_on":
         layout.bgkeys_on = bv
-      case "hunt_on":
-        layout.hunt_on = bv
-      case "combat_watch_on":
-        layout.combat_watch_on = bv
-      case "auto_stuck_on":
-        layout.auto_stuck_on = bv
-      case "aggro_first_on":
-        layout.aggro_first_on = bv
-      case "melee_first_on":
-        layout.melee_first_on = bv
-      case "pocket_on":
-        layout.pocket_on = bv
+      case "density_on":
+        layout.density_on = bv
+      case "preselect_on":
+        layout.preselect_on = bv
+      case "reach_gate_on":
+        layout.reach_gate_on = bv
+      case "stuck_on":
+        layout.stuck_on = bv
       case "sfx_on":
         layout.sfx_on = bv
       case "fx_laser_on":
         layout.fx_laser_on = bv
       case "trail_on":
         layout.trail_on = bv
+      case "stats_on":
+        layout.stats_on = bv
+      case "route_overlay_on":
+        layout.route_overlay_on = bv
       case "hillshade_on":
         layout.hillshade_on = bv
       case "nowalk_on":
@@ -468,16 +464,8 @@ flyff_load_cfg :: proc(layout: ^Flyff_Layout, path: string) -> bool {
         layout.collider_memory_on = bv
       case "collider_memory_map":
         layout.collider_memory_map = bv
-      case "density_hue_on":
-        layout.density_hue_on = bv
-      case "la_hesitate_on":
-        layout.la_hesitate_on = bv
-      case "la_jump_on":
-        layout.la_jump_on = bv
-      case "la_step_on":
-        layout.la_step_on = bv
-      case "la_maxrange_on":
-        layout.la_maxrange_on = bv
+      case "hold_on":
+        layout.hold_on = bv
       }
       continue
     }
@@ -493,11 +481,6 @@ flyff_load_cfg :: proc(layout: ^Flyff_Layout, path: string) -> bool {
       continue
     }
     layout_set_field(layout, key, u64(v))
-  }
-  // Migration: a cfg written before the density rework has only the legacy continuous weight. A positive
-  // weight meant "density on", so carry the intent over; the next save writes the new keys explicitly.
-  if !saw_density_on && layout.density_weight > 0 {
-    layout.density_on = true
   }
   return true
 }
@@ -609,6 +592,18 @@ cli_status_full :: proc(session: ^Session) {
   } else {
     fmt.println("  penya_off=0x0    [--] radar '+penya' pop off. fix: 'findpenya <current-penya>'")
   }
+  // Kill credit for a mob you never targeted (the death watch). Heuristic until findmurderer pins both
+  // halves of the exact test, so this reports which of the two is actually deciding right now.
+  if L.murderer_off != 0 && L.idplayer_off != 0 {
+    my_id := read_player_id(session)
+    if my_id != 0 {
+      fmt.printfln("  murderer_off=0x%X idplayer_off=0x%X  [OK] untargeted kills credited EXACTLY (your m_idPlayer reads %d)", L.murderer_off, L.idplayer_off, my_id)
+    } else {
+      fmt.printfln("  murderer_off=0x%X idplayer_off=0x%X  [--] pinned but m_idPlayer reads 0 - be in-game, or re-run 'findmurderer'", L.murderer_off, L.idplayer_off)
+    }
+  } else {
+    fmt.println("  murderer_off=0x0 [--] untargeted (AOE) kills credited by aggro/damage, not exactly. fix: 'findmurderer'")
+  }
   // inventory-full detector - optional; live-read the current fill if pinned (doubles as verification).
   if L.inv_off != 0 && L.item_stride != 0 {
     if used, free, cap, ok := read_inventory_counts(session); ok {
@@ -681,23 +676,36 @@ cli_status_full :: proc(session: ^Session) {
     fmt.println("       [--] pinned but off - 'bgkeys on' to hold the client's input pass open.")
   }
 
-  // --- Look-alive tuning (mode toggle mirrored in Session; sub-feature enables + delays persisted here) ---
+  // --- Leash tracking (radar mob tint + the "N on you" HUD gauge) ---
+  // No finder of its own: every offset it needs is pinned by 'setup' for other reasons, and typeflag_off
+  // is DERIVED from iddest_off rather than found. Listed anyway, because "the tint does nothing" has to
+  // have an answer here rather than in the source.
   fmt.println("")
-  fmt.printfln("LOOK-ALIVE (human-like farming; mode is %s) - tune in radar Options or 'lookalive ...':", session.lookalive_on ? "ON" : "off")
-  fmt.printfln(
-    "  enables: hesitate %s  jump %s  step %s  max-range %s",
-    L.la_hesitate_on ? "on" : "off", L.la_jump_on ? "on" : "off", L.la_step_on ? "on" : "off", L.la_maxrange_on ? "on" : "off",
-  )
-  fmt.printfln(
-    "  hesitation %.2f-%.2fs   jump interval %.2f-%.2fs   jump chance %d%%",
-    L.la_hold_min, L.la_hold_max, L.la_jump_min, L.la_jump_max, L.la_jump_chance,
-  )
-  fmt.printfln(
-    "  step chance %d%%   step spread %.1fu   max-range %.1fu (beyond -> shrinking-hop approach)",
-    L.la_step_chance, L.la_step_spread, L.la_max_range,
-  )
-  if !move_ok {
-    fmt.println("  note: step + max-range approach (and jumps) are inert until 'findmove' is set up; hesitation still applies.")
+  fmt.println("LEASH TRACKING (radar 'mobtint leash' + the aggro/leash HUD gauge) - OPTIONAL:")
+  if leash_offsets_ready(session) {
+    typeflag_off := leash_typeflag_off(session)
+    derived := L.typeflag_off == 0 ? " (derived from iddest_off)" : " (pinned by hand)"
+    fmt.printfln("  [OK] anchors trackable - reads pos/hp/iddest/destpos/objid, all already pinned.")
+    fmt.printfln("       typeflag_off=0x%X%s - only OBJTYPE_FLYING is read off it (spawn tether 150 vs 210).", typeflag_off, derived)
+    fmt.printfln("       tracking %d monster(s) right now; mob tint = %s.", len(session.leash), mob_tint_name(L.mob_tint))
+    if !leash_wanted(session) {
+      fmt.println("       [--] idle: it only samples while 'mobtint leash' is on or the radar is open.")
+    }
+  } else {
+    fmt.println("  [--] INERT - needs pos_off/hp_off/iddest_off/destpos_off/objid_off. fix: 'setup <name>' (+ 'findmove').")
+  }
+  fmt.println("       NB both thresholds are SERVER-side (CAIMonster), so the readout is RECONSTRUCTED:")
+  fmt.printfln("       %.0f from spawn (%.0f flying), %.0f from where it was last hit. See 'leash'.", LEASH_HOME_GROUND, LEASH_HOME_FLYING, LEASH_RETURN_TO_BEGIN)
+  if L.hold_on {
+    ground := "no map bound yet"
+    if session.spawn_memory_bound {
+      ground = session.spawn_memory_map_ok \
+        ? fmt.tprintf("map %d", session.spawn_memory_map) \
+        : fmt.tprintf("world 0x%X", session.spawn_memory_world)
+    }
+    fmt.printfln("  [OK] hold overlay ON - %d spawn cell(s) remembered on %s ('gather' ranks them).", len(session.spawn_memory), ground)
+  } else {
+    fmt.println("  [--] hold overlay OFF - no hold region, and no spawn ground is being learned ('hold on').")
   }
 
   // --- Sweep mode (painted route; per-run state, nothing persisted) ---
@@ -726,18 +734,11 @@ cli_status_full :: proc(session: ^Session) {
     )
     fmt.printfln(
       "  brush width = attack_range (%.1f); only mobs already inside it are eligible, so nothing pulls you off the route.%s",
-      L.attack_range, session.hunt_on ? "  hunt is suppressed until the lane ends." : "",
+      L.attack_range,
     )
     fmt.println("  'sweep' for detail, 'sweep off' to drop it.")
   } else {
     fmt.printfln("SWEEP mode: [OK] ready, no lane armed  <- right-drag inside the green ring on the radar, or 'sweep to <x,z>'. brush width = attack_range (%.1f).", L.attack_range)
-  }
-
-  // --- Hunt mode (commit-to-one-target; standalone, mirrored in Session) ---
-  fmt.println("")
-  fmt.printfln("HUNT mode: %s  <- commit to one target (giant/quest), never drop it for being far/unreachable. 'hunt on|off'.", session.hunt_on ? "ON" : "off")
-  if session.hunt_on && !move_ok {
-    fmt.println("  note: side-stepping around blocks needs 'findmove'; without it, hunt still never drops the target but can't step around a wall.")
   }
 
   // --- Species prop-table gate for no-name auto ---
@@ -765,34 +766,50 @@ cli_status_full :: proc(session: ^Session) {
   fmt.printfln("  radar_range=%v  <- radar display only: how far it gathers/draws mob dots (world units). Options slider or 'set radar_range <n>' (40-400).", L.radar_range)
   fmt.printfln("  %s  <- DRAW-ONLY, never gates reach/targeting. 'collmem [on|off|map|clear]' (radar key M), 'set collider_memory_range <n>'.", collmem_status_line(session))
   fmt.printfln(
-    "  density: %s  <- auto's cluster steering. OFF = plain nearest (v0.4.0 behaviour). ON commits to a mob pack until it's wiped and only detours to a denser pack past the gate. 'density on|off', 'density mingain <n>' (default %d), 'density detour <n>' (default %v).",
-    L.density_on ? fmt.tprintf("ON (mingain=%d detour=%v)", L.density_min_gain, L.density_max_detour) : "OFF",
-    FLYFF_DENSITY_MIN_GAIN,
-    FLYFF_DENSITY_MAX_DETOUR,
+    "  object reach: cached full-scan (finds every collidable prop; no findcull needed)   reach-gate: %s",
+    world != 0 ? "ON" : "on (activates once in-game)",
   )
-  fmt.printfln(
-    "  object reach: cached full-scan (finds every collidable prop; no findcull needed)   auto reach-gate: %s",
-    session.reach_gate_on ? (world != 0 ? "ON" : "on (activates once in-game)") : "OFF",
-  )
+  // The four farm toggles, in one place. They persist to flyff.cfg and every one of them changes what a
+  // run DOES, so a status that did not report them would let the tool disagree with itself about how it
+  // is configured - which is exactly how the cutover's silently-pinned defaults went unnoticed.
+  fmt.println("")
+  fmt.println("FARM TOGGLES (persisted; each has a command of its own):")
+  if L.density_on {
+    fmt.printfln(
+      "  density      ON   mingain=%d detour=%v  <- auto may walk away from a good mob to reach a denser pack. 'density off' for the plain ladder.%s",
+      L.density_min_gain, L.density_max_detour, status_override_note(session, .Density),
+    )
+  } else {
+    fmt.printfln(
+      "  density      off  (mingain=%d detour=%v, inert)  <- the plain ladder: aggro, melee, in-range, nearest. 'density on' enables pack steering.%s",
+      L.density_min_gain, L.density_max_detour, status_override_note(session, .Density),
+    )
+  }
+  fmt.printfln("  preselect    %s  <- scan for the NEXT target during the fight, so the pick after a kill is instant. 'preselect on|off'.%s", session.preselect_on ? "ON " : "off", status_override_note(session, .Preselect))
+  fmt.printfln("  reach-gate   %s  <- skip mobs the collision oracle says are unreachable. 'reachgate on|off'.%s", session.reach_gate_on ? "ON " : "off", status_override_note(session, .Reach_Gate))
+  fmt.printfln("  stuck watch  %s  <- give up on a mob you have stopped closing on. 'stuck on|off'.%s", session.auto_stuck_on ? "ON " : "off", status_override_note(session, .Stuck_Recovery))
+  fmt.printfln("  attack rate  %dms  <- how fast `kill` re-presses its attack key; also the client's walk-in speed. 'set attack_rate_ms <n>' (default %d).%s", L.attack_rate_ms, FLYFF_ATTACK_RATE_MS, status_override_note(session, .Attack_Rate_Ms))
+  if behaviour_settings_any(session.script.settings) && session.script.active {
+    fmt.printfln("  ^ '%s' is running and states some of its own - 'settings' for the full picture.", session.script.name)
+  }
   {
     // The priority ladder in one line per rung - the same order tc_pick_one runs, so `status full` and
-    // `priority` can't tell different stories. Full detail + the toggles live in `priority`.
+    // the picker cannot tell different stories. The rungs are not switchable any more: the ladder IS the
+    // policy, and a behaviour that wants a different one says so with a different verb (`kill in_range`).
     melee_r, engage_r := pick_ranges(session)
     fmt.printfln(
-      "  priority ladder: 1.attacking-me %s  2.melee %s (%.1f)  3.in-range %s (%.1f)  4.pack-steering %s  5.nearest ON   <- 'priority' to change",
-      session.aggro_first_on ? (L.objid_off != 0 && L.iddest_off != 0 ? "ON" : "on/INERT") : "off",
-      session.melee_first_on ? "ON" : "off", melee_r,
-      session.pocket_on ? "ON" : "off", engage_r,
-      L.density_on ? "ON" : "off",
+      "  priority ladder: 1.attacking-me %s  2.melee (%.1f)  3.in-range (%.1f)  4.pack-steering  5.nearest",
+      L.objid_off != 0 && L.iddest_off != 0 ? "ON" : "INERT",
+      melee_r,
+      engage_r,
     )
-    if session.aggro_first_on && (L.objid_off == 0 || L.iddest_off == 0) {
+    if L.objid_off == 0 || L.iddest_off == 0 {
       fmt.println("    ! rung 1 is INERT: it compares each mob's m_idDest against your own OBJID, so it needs objid_off + iddest_off. fix: setup <name>")
     }
   }
   fmt.printfln(
-    "  combat-watch: %s  <- while the locked mob's HP is falling, the stuck-plateau + reach re-watch never drop it (high-HP mobs get finished instead of skipped mid-fight). 'combatwatch on|off|<seconds>', 'set combat_grace <s>' (default %v).",
-    session.combat_watch_on ? (L.hp_off != 0 ? fmt.tprintf("ON (grace %.1fs)", L.combat_grace) : "on but INERT - hp_off unset, run 'setup <name> [hp]'") : "OFF",
-    FLYFF_COMBAT_GRACE,
+    "  combat-watch: %s  <- while the locked mob's HP is falling, the stuck-plateau + reach re-watch never drop it (high-HP mobs get finished instead of skipped mid-fight).",
+    L.hp_off != 0 ? fmt.tprintf("ON (grace %.1fs)", f64(FLYFF_COMBAT_GRACE)) : "INERT - hp_off unset, run 'setup <name> [hp]'",
   )
   coll_set := L.coll_obj3d_off != 0 && L.coll_type_off != 0
   fmt.printfln(
@@ -819,6 +836,35 @@ cli_status_full :: proc(session: ^Session) {
     fmt.println("    [OK] IntersectObjLine prologue verified - safe to CALL, but the injection races the game's world lists; leave OFF for farming.")
   } else if L.intersectobjline_rva != 0 {
     fmt.println("    [note] IntersectObjLine prologue doesn't match - a patch moved it; run 'findobjline' to re-pin it before 'meshreach on'.")
+  }
+  // The client's UI object tree (window.odin). Live-probe it: walking from the pinned root is the only
+  // thing that proves the pin AND the prefix offsets are still right after a patch.
+  fmt.printfln(
+    "  wndroot_rva=0x%X  UI window tree: %s",
+    L.wndroot_rva,
+    L.wndroot_rva != 0 ? "pinned" : "OFF (run 'findwnd' - `wnd` and NPC interaction need it)",
+  )
+  if L.wndroot_rva != 0 {
+    root, rok := wnd_root(session)
+    if !rok {
+      fmt.println("    [SUSPECT] the root slot reads NULL - either a loading screen, or a patch moved it; re-run 'findwnd'.")
+    } else {
+      live := len(wnd_tree(session))
+      fmt.printfln("    [OK] root=0x%X, %d windows live.", root, live)
+      fmt.printfln(
+        "    prefix: parent=0x%X children=0x%X id=0x%X visible=0x%X style=0x%X title=0x%X rect=0x%X push=0x%X",
+        L.wnd_parent_off, L.wnd_children_off, L.wnd_id_off, L.wnd_visible_off,
+        L.wnd_style_off, L.wnd_title_off, L.wnd_rect_off, L.wnd_push_off,
+      )
+    }
+    if L.wnd_notify_slot != 0 {
+      fmt.printfln(
+        "    notify slots: OnChildNotify=%d OnCommand=%d  -> `wnd click` armed.",
+        L.wnd_notify_slot, L.wnd_command_slot,
+      )
+    } else {
+      fmt.println("    [note] the notify vtable slots are unpinned - `wnd tree` works, `wnd click` refuses. Re-run 'findwnd'.")
+    }
   }
   // Camera-independent obstacle source (CLandscape.m_apObject flat arrays). Live-probe the player tile's
   // OT_OBJ count; a plausible value confirms landobj_off. This is what makes reach see off-camera props.
@@ -966,8 +1012,8 @@ cli_set :: proc(session: ^Session, args: []string) {
     return
   }
   // attack_range / radar_range / density_weight / density_max_detour / la_* delays are the fractional
-  // fields - parse as floats (la_jump_chance is an int and takes the generic parse_addr path below).
-  if args[0] == "attack_range" || args[0] == "radar_range" || args[0] == "trail_len" || args[0] == "trail_fade" || args[0] == "alert_scale" || args[0] == "hillshade_z" || args[0] == "hillshade_light" || args[0] == "collider_memory_range" || args[0] == "density_weight" || args[0] == "density_max_detour" || args[0] == "combat_grace" || args[0] == "melee_range" || args[0] == "la_hold_min" || args[0] == "la_hold_max" || args[0] == "la_jump_min" || args[0] == "la_jump_max" || args[0] == "la_step_spread" || args[0] == "la_max_range" || args[0] == "ui_scale" {
+  // fields - parse as floats (the int-valued ones take the generic parse_addr path below).
+  if args[0] == "attack_range" || args[0] == "radar_range" || args[0] == "trail_len" || args[0] == "trail_fade" || args[0] == "alert_scale" || args[0] == "sfx_volume" || args[0] == "hillshade_z" || args[0] == "hillshade_light" || args[0] == "collider_memory_range" || args[0] == "density_weight" || args[0] == "density_max_detour" || args[0] == "melee_range" || args[0] == "la_step_spread" || args[0] == "ui_scale" || args[0] == "attack_rate_ms" {
     fv, ok := strconv.parse_f64(args[1])
     if !ok || fv < 0 {
       fmt.eprintfln("invalid value: %s (want a number >= 0, e.g. 1.75)", args[1])
@@ -984,6 +1030,8 @@ cli_set :: proc(session: ^Session, args: []string) {
       session.layout.trail_fade = f32(fv)
     case "alert_scale":
       session.layout.alert_scale = f32(fv)
+    case "sfx_volume":
+      session.layout.sfx_volume = clamp(f32(fv), 0, 1) // a level, not a gain - louder than the sample is not a thing
     case "collider_memory_range":
       session.layout.collider_memory_range = f32(fv)
       collider_memory_trim(session) // shrinking it evicts now, not at the next 16-unit rebuild
@@ -992,22 +1040,14 @@ cli_set :: proc(session: ^Session, args: []string) {
       session.layout.density_weight = f32(fv)
     case "density_max_detour":
       session.layout.density_max_detour = f32(fv)
-    case "combat_grace":
-      session.layout.combat_grace = f32(fv)
+    case "attack_rate_ms":
+      // Parsed as a float purely so it echoes as a decimal - the generic path below prints hex, which
+      // for a millisecond count reads as a typo. Floored at use, not here (see kill_repress_ns).
+      session.layout.attack_rate_ms = int(fv)
     case "melee_range":
       session.layout.melee_range = f32(fv)
-    case "la_hold_min":
-      session.layout.la_hold_min = f32(fv)
-    case "la_hold_max":
-      session.layout.la_hold_max = f32(fv)
-    case "la_jump_min":
-      session.layout.la_jump_min = f32(fv)
-    case "la_jump_max":
-      session.layout.la_jump_max = f32(fv)
     case "la_step_spread":
       session.layout.la_step_spread = f32(fv)
-    case "la_max_range":
-      session.layout.la_max_range = f32(fv)
     case "hillshade_z":
       session.layout.hillshade_z = f32(fv)
     case "hillshade_light":
